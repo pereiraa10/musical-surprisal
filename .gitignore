@@ -33,4 +33,6 @@ TRF/pickles/
 TRF/TRF_diagnostics_output/
 TRF/TRF_offset_diagnostic_output/
 
+*.log
 
+*PROMPT.md
