@@ -1,10 +1,17 @@
 """
-training_harness.py — generalized SGD training/eval, reusing StimToEEG /
-extract_kernel / _pearsonr_channels / _to_tensor directly from TRF_conv.py
-(imported, not duplicated). Generalizes TRF_conv.train_one_fold /
-loocv_conv from "single subject, leave-one-trial-out" to "an explicit,
-possibly-multi-subject train/val/test trial-key split" -- the shape every
-splits.py paradigm produces.
+training_harness.py — generalized SGD training/eval, reusing
+_pearsonr_channels / _to_tensor / DEVICE directly from TRF_conv.py (imported,
+not duplicated -- these are family-agnostic helpers, byte-identical in
+TRF_transformer.py by the "each script owns its full loop" convention).
+Generalizes TRF_conv.train_one_fold / loocv_conv from "single subject,
+leave-one-trial-out" to "an explicit, possibly-multi-subject train/val/test
+trial-key split" -- the shape every splits.py paradigm produces.
+
+Model construction itself is NOT hardcoded to any one architecture: the
+caller (run_common.run_fold) passes a `model_ctor` callable built from
+model_registry.MODEL_REGISTRY, so this same train_pooled trains both
+TRF_conv.StimToEEG and TRF_transformer.StimToEEGTransformer without knowing
+which one it is.
 
 Early stopping: unlike train_one_fold (which carves an "inner val trial" out
 of its own training trials, since single-subject LOOCV has no other val
@@ -25,22 +32,21 @@ from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # experiments/, not a package
 
-from TRF_conv import (
-    StimToEEG, _pearsonr_channels, _to_tensor,
-    DEVICE, HIDDEN, N_BLOCKS, EPOCHS, LR, WEIGHT_DECAY, EARLY_STOP_PATIENCE,
-    BATCH_SIZE, SEED,
-)
+from TRF_conv import _pearsonr_channels, _to_tensor, DEVICE
 
 from dataset_pool import MultiSubjectWindowDataset
 
 
-def train_pooled(ds_by_subject, train_keys, val_keys, n_features, n_channels, variant,
-                  epochs=EPOCHS, lr=LR, weight_decay=WEIGHT_DECAY, patience=EARLY_STOP_PATIENCE,
-                  hidden=HIDDEN, n_blocks=N_BLOCKS, batch_size=BATCH_SIZE, seed=SEED,
+def train_pooled(ds_by_subject, train_keys, val_keys, n_features, n_channels, model_ctor,
+                  epochs, lr, weight_decay, patience, batch_size, seed,
                   window_dataset_cls=MultiSubjectWindowDataset, debug=False):
     """Pooled multi-subject training. Returns (model, train_mse_history,
     val_mse_history, val_r_history) -- same shape as TRF_conv.train_one_fold.
 
+    model_ctor : callable(n_features, n_channels) -> nn.Module. Built by the
+        caller (run_common.run_fold) from model_registry.MODEL_REGISTRY,
+        already closed over that architecture's hyperparameters and variant
+        -- this function itself is architecture-agnostic.
     window_dataset_cls : the MultiSubjectWindowDataset-shaped class to use
         for building train/val window sets. Overridable so
         null_baseline_mismatched_stimulus.py can pass its
@@ -48,7 +54,7 @@ def train_pooled(ds_by_subject, train_keys, val_keys, n_features, n_channels, va
         harness without duplicating the training loop.
     """
     torch.manual_seed(seed)
-    model = StimToEEG(n_features, n_channels, variant, hidden=hidden, n_blocks=n_blocks).to(DEVICE)
+    model = model_ctor(n_features, n_channels).to(DEVICE)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     loss_fn = nn.MSELoss()
 

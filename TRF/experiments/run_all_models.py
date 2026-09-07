@@ -1,22 +1,23 @@
 """
-run_all_models.py — run all 4 TRF experiment scripts, then compare results.
+run_all_models.py — run all 7 TRF experiment scripts, then compare results.
 
-Runs TRF_sklearn.py / TRF_mne.py / TRF_boosting.py / TRF_conv.py as
-subprocesses (each already loops over every subject x feature_set and saves its
-own pickles incrementally via results.py) so there's no shared-interpreter
+Runs TRF_sklearn.py / TRF_mne.py / TRF_boosting.py / TRF_conv.py /
+TRF_conv_simple.py / TRF_transformer.py / TRF_transformer_simple.py as
+subprocesses (each already loops over every subject x feature_set and saves
+its own pickles incrementally via results.py) so there's no shared-interpreter
 state between them (each sets up its own torch/mne/eelbrain globals). If a
 script fails, its failure is logged and the remaining scripts still run —
 partial results are still useful, and each script's pickles are already
 durable on disk before any failure downstream.
 
-All 4 subprocesses are pinned to the same save_dir (resolved once, up front)
+All 7 subprocesses are pinned to the same save_dir (resolved once, up front)
 so a run spanning midnight doesn't split across two date-stamped folders.
 Once every selected script has been attempted, compare_models.main() builds
 comparison plots from whatever pickles ended up in that save_dir.
 
 Usage
 -----
-    python run_all_models.py                       # all 4 models
+    python run_all_models.py                       # all 5 models
     python run_all_models.py --models sklearn,mne   # subset
     python run_all_models.py --config config_lofi.yaml --sfreq 128
         # (any flag not claimed below is forwarded verbatim to every script)
@@ -37,12 +38,15 @@ MODEL_SCRIPTS = {
     'mne': 'TRF_mne.py',
     'boosting': 'TRF_boosting.py',
     'conv': 'TRF_conv.py',
+    'conv_simple': 'TRF_conv_simple.py',
+    'transformer': 'TRF_transformer.py',
+    'transformer_simple': 'TRF_transformer_simple.py',
 }
 
 
 def _build_parser():
     p = argparse.ArgumentParser(
-        description="Run all 4 TRF experiment scripts, then compare results.")
+        description="Run all 7 TRF experiment scripts, then compare results.")
     p.add_argument("--models", default=None,
                    help=f"Comma-separated subset of {list(MODEL_SCRIPTS)} (default: all).")
     return p
