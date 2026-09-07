@@ -54,6 +54,17 @@ import matplotlib
 matplotlib.use('Agg')   # non-interactive backend; safe on headless machines
 import matplotlib.pyplot as plt
 import eelbrain
+# frame=False: skip eelbrain's wx-backed GUI figure frame (only used for
+# interactive extras like clipboard-copy; irrelevant here since every plot
+# call already passes show=False). Without this, eelbrain still tries to
+# open that wx frame regardless of matplotlib's backend, which is fatal
+# (SIGTRAP, no catchable exception) when triggered from a non-main thread --
+# e.g. generalization_holdout/run_common.py's concurrent multi-spec sweep
+# (ThreadPoolExecutor, max_workers > 1) calling save_holdout_result from a
+# worker thread. matplotlib.use('Agg') above does NOT cover this -- it only
+# selects matplotlib's own canvas backend, not eelbrain's separate wx frame
+# wrapper.
+eelbrain.configure(frame=False)
 
 DEFAULT_SFREQ = 64
 DEFAULT_CHANNEL_IDX = 0
@@ -312,6 +323,76 @@ def plot_alignment(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, sfreq=DEFA
     plt.tight_layout()
     suffix = '_raw' if raw_units else ''
     fname = save_dir / f"{subject}_{feature_set}_{model_tag}_alignment_ch{ch}{suffix}.png"
+    plt.savefig(fname, dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    return fname
+
+
+def plot_alignment_rescaled(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, sfreq=DEFAULT_SFREQ,
+                             raw_units=True, n_seconds=10):
+    """Predicted-vs-actual EEG alignment plot, like `plot_alignment`, but with
+    the predicted trace rescaled to match the actual trace's amplitude
+    (std-matching gain applied to Y_pred only) before plotting.
+
+    Why this exists (see paper §4.4 / Figure 4): predicted EEG amplitude
+    shrinks toward the (z-scored) mean of ~0 relative to the actual trace even
+    when the predicted *shape*/timing tracks it well -- expected for a
+    regularized/CV'd model with r well below 1, but it makes the predicted
+    curve read as a flat line near zero in a plain overlay. Rescaling display
+    amplitude only, and stating that plainly in the title/caption, keeps this
+    from being mistaken for a higher correlation than what `r` (computed from
+    the *original*, unscaled Y_pred -- rescaling for display never touches
+    r_per_channel) actually reports.
+
+    Gain is a single scalar per (subject, channel): std(Y_true) / std(Y_pred)
+    over the plotted window, so the predicted trace's *curvature* becomes
+    visible without altering its timing or sign.
+    """
+    Y_true, Y_pred = result['Y_true'], result['Y_pred']
+    if Y_true is None or Y_pred is None:
+        return
+
+    meta = result['meta']
+    subject, feature_set = meta['subject'], meta['feature_set']
+    model_tag = meta['model_family']
+    if meta.get('model_variant'):
+        model_tag = f"{model_tag}_{meta['model_variant']}"
+
+    if raw_units:
+        trial_boundaries = meta['trial_boundaries']
+        Y_true = _invert_zscore(Y_true, trial_boundaries, subject)
+        Y_pred = _invert_zscore(Y_pred, trial_boundaries, subject)
+        unit_label = 'μV'
+    else:
+        unit_label = 'z-score'
+
+    r_vals = result['r_per_channel']
+    ch = channel_idx if channel_idx < Y_true.shape[1] else 0
+    n_plot = min(len(Y_true), int(n_seconds * sfreq))
+    t_plot = np.arange(n_plot) / sfreq
+
+    true_plot = Y_true[:n_plot, ch]
+    pred_plot = Y_pred[:n_plot, ch]
+    pred_std = pred_plot.std()
+    gain = true_plot.std() / pred_std if pred_std > 0 else 1.0
+    pred_rescaled = pred_plot * gain
+
+    fig, ax = plt.subplots(figsize=(14, 4))
+    fig.suptitle(
+        f'Predicted vs Actual EEG (predicted trace rescaled ×{gain:.1f} for visibility)\n'
+        f'{subject}, channel {ch}  ·  {model_tag}  ·  {feature_set}  ·  r = {r_vals[ch]:.3f}',
+        fontsize=12, fontweight='bold')
+    ax.plot(t_plot, true_plot, color='black', lw=0.8, label='Actual EEG')
+    ax.plot(t_plot, pred_rescaled, color='seagreen', lw=1.0, alpha=0.85,
+            label=f'Predicted EEG ×{gain:.1f}  (r = {r_vals[ch]:.3f}, computed on unscaled Y_pred)')
+    ax.set_ylabel(unit_label)
+    ax.set_xlabel('Time (s)')
+    ax.legend(fontsize=9)
+    ax.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    suffix = '_raw' if raw_units else ''
+    fname = save_dir / f"{subject}_{feature_set}_{model_tag}_alignment_ch{ch}{suffix}_rescaled.png"
     plt.savefig(fname, dpi=150, bbox_inches='tight')
     plt.close(fig)
     return fname
