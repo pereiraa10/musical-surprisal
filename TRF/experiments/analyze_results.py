@@ -53,9 +53,16 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
     (acoustic vs full) for multiple models, followed by a grouped bar chart of
     each subject's mean full-model r, one colored bar per model. Prints a
     p-value / mean-diff table below the plots.
+
+    Per-subject r is built from per_trial_r (mean over channels -> per-trial
+    vector, then mean over trials -> subject scalar), matching
+    build_main_results_table's Di Liberto-replication column exactly, rather
+    than r_per_channel's whole-session-concatenated statistic. Models whose
+    pickles only carry r_per_channel (eelbrain.boosting) are skipped per
+    missing subject, or entirely if no subject has per_trial_r.
     """
     if models is None:
-        models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_nonlinear','conv_linear','conv_separable' ]
+        models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'conv_simple', 'transformer_attn', 'transformer_simple' ]
 
     colors = ['steelblue', 'darkorange']
     fig, ax = plt.subplots(figsize=(12, 6))
@@ -69,32 +76,54 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
 
     stats_rows = []
     model_subject_r_full = {}  # model_name -> {sub: mean r across channels, full condition}
+    plotted_models = []  # models that actually had >=1 subject's data on disk
+    skipped_models = []  # models with zero matching pkl files (e.g. not yet rerun)
+    no_trial_r_models = []  # models found on disk but with no per_trial_r to average (e.g. boosting)
 
-    for i, model_name in enumerate(models):
-        r_acoustic_all = []
-        r_full_all = []
+    for model_name in models:
+        r_acoustic_per_sub = []
+        r_full_per_sub = []
         subs_used = []
+        subs_missing_trial_r = []
 
         for sub in range(1, n_subjects + 1):
             try:
                 a = eelbrain.load.unpickle(f"results/{pickle_folder}/Sub{sub}__{model_name}__acoustic.pkl")
                 f = eelbrain.load.unpickle(f"results/{pickle_folder}/Sub{sub}__{model_name}__acoustic_and_surprisal.pkl")
-                r_acoustic_all.append(a['r_per_channel'])
-                r_full_all.append(f['r_per_channel'])
-                subs_used.append(sub)
             except FileNotFoundError:
                 # skip missing subjects for this model
                 continue
 
-        if len(r_acoustic_all) == 0:
+            a_pt, f_pt = a['per_trial_r'], f['per_trial_r']
+            if a_pt is None or f_pt is None:
+                # whole-session-only result (e.g. eelbrain.boosting) -- no
+                # trial-level r to average, unlike everything else here
+                subs_missing_trial_r.append(sub)
+                continue
+
+            # match build_main_results_table's Di Liberto-replication
+            # methodology exactly: mean over channels -> per-trial vector,
+            # then mean over trials -> one scalar per subject. nanmean
+            # guards the rare zero-variance-channel trial where pearsonr
+            # returns NaN, the same case pandas' .mean() silently skips
+            # there.
+            r_acoustic_per_sub.append(np.nanmean(a_pt, axis=1).mean())
+            r_full_per_sub.append(np.nanmean(f_pt, axis=1).mean())
+            subs_used.append(sub)
+
+        if subs_missing_trial_r:
+            no_trial_r_models.append((model_name, len(subs_missing_trial_r)))
+
+        if len(r_acoustic_per_sub) == 0:
+            skipped_models.append(model_name)
             continue
 
-        r_acoustic_all = np.array(r_acoustic_all)
-        r_full_all = np.array(r_full_all)
-        r_acoustic_per_sub = r_acoustic_all.mean(axis=1)
-        r_full_per_sub = r_full_all.mean(axis=1)
+        r_acoustic_per_sub = np.array(r_acoustic_per_sub)
+        r_full_per_sub = np.array(r_full_per_sub)
         model_subject_r_full[model_name] = dict(zip(subs_used, r_full_per_sub))
 
+        i = len(plotted_models)
+        plotted_models.append(model_name)
         base = i * spacing
         pos = [base + 1, base + 2]
         centers.append((pos[0] + pos[1]) / 2)
@@ -127,8 +156,8 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
             sem = d.std() / np.sqrt(len(d))
             ax.errorbar(pos[k], mean_val, yerr=sem, fmt='o', color='black',
                         markersize=6, capsize=4, linewidth=1.5, zorder=5)
-            ax.text(pos[k] + 0.08, mean_val, f'Mean: {mean_val:.4f}',
-                            color='black', fontsize=10, fontweight='bold', zorder=6) #va='center', ha='left',
+            # ax.text(pos[k] + 0.08, mean_val, f'Mean: {mean_val:.4f}',
+            #                 color='black', fontsize=10, fontweight='bold', zorder=6) #va='center', ha='left',
 
         # optional: compute and display p-value for this model
         try:
@@ -145,9 +174,16 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
         except Exception:
             pass
 
+    if skipped_models:
+        print(f"[warn] no pickles found under results/{pickle_folder}/ for: {skipped_models} "
+              f"-- excluded from the plot below")
+    if no_trial_r_models:
+        print(f"[warn] whole-session-only results (no per_trial_r) skipped for some subjects: "
+              f"{no_trial_r_models} -- these subjects excluded from that model's mean r")
+
     ax.set_xticks(centers)
-    ax.set_xticklabels(models, fontsize=11)
-    ax.set_xlim(-0.5, spacing * len(models) - 0.5)
+    ax.set_xticklabels(plotted_models, fontsize=11)
+    ax.set_xlim(-0.5, spacing * len(plotted_models) - 0.5)
     ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
     ax.set_title(f'Comparison across models', fontsize=13)
     ax.axhline(0, color='gray', linewidth=0.8, linestyle='--', alpha=0.5)
@@ -219,6 +255,12 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
 
         except FileNotFoundError:
             print(f"  Sub{sub:02d} missing — skipping")
+
+    if len(r_acoustic_all) == 0:
+        raise FileNotFoundError(
+            f"No pickles found for model='{model}' under results/{pickle_folder}/ "
+            f"(looked for Sub1..Sub{n_subjects}__{model}__{{acoustic,acoustic_and_surprisal}}.pkl). "
+            f"Has this model been run into that folder yet?")
 
     r_acoustic_all = np.array(r_acoustic_all)  # (n_subjects, n_channels)
     r_full_all     = np.array(r_full_all)
@@ -574,6 +616,82 @@ def _resolve_montage_info(channel_names):
         f"every channel name in {list(channel_names)}. Add the correct montage "
         f"to _TOPOMAP_CANDIDATE_MONTAGES in analyze_results.py."
     )
+
+
+def find_example_pngs(model, subject, feature_set='acoustic_and_surprisal', pickle_folder='baselines',
+                       channel_idx=None):
+    """Paths to the PNGs `results.save_result` already wrote alongside a
+    given result's pickle -- alignment (raw units), topobutterfly, and
+    topoarray -- for paper §4.4 Figures 3/4, so a representative example
+    (e.g. from `find_representative_example`) can be displayed directly
+    rather than regenerated. `channel_idx=None` looks up whichever channel
+    index the alignment PNG for this (model, subject, feature_set) was
+    actually saved under (glob match), since it isn't always channel 0.
+
+    Returns a dict {'alignment': Path|None, 'topobutterfly': Path|None,
+    'topoarray': Path|None} -- a missing file (e.g. this model/subject
+    predates topomap generation, or Y_true/Y_pred was None, as for
+    eelbrain.boosting) yields None for that key rather than raising.
+    """
+    sub_str = subject if isinstance(subject, str) else f"Sub{subject}"
+    base_dir = Path("results") / pickle_folder
+
+    if channel_idx is None:
+        matches = sorted(base_dir.glob(f"{sub_str}_{feature_set}_{model}_alignment_ch*_raw.png"))
+        alignment = matches[0] if matches else None
+    else:
+        candidate = base_dir / f"{sub_str}_{feature_set}_{model}_alignment_ch{channel_idx}_raw.png"
+        alignment = candidate if candidate.exists() else None
+
+    topobutterfly = base_dir / f"{sub_str}_{feature_set}_{model}_topobutterfly.png"
+    topoarray = base_dir / f"{sub_str}_{feature_set}_{model}_topoarray_raw.png"
+
+    return {
+        'alignment': alignment,
+        'topobutterfly': topobutterfly if topobutterfly.exists() else None,
+        'topoarray': topoarray if topoarray.exists() else None,
+    }
+
+
+def load_result(model, subject, feature_set='acoustic_and_surprisal', pickle_folder='baselines'):
+    """Load a single result pickle by (model, subject, feature_set), same
+    filename convention as every loader above. `subject` may be an int (2) or
+    a string ('Sub2'). Returns the raw result dict (meta, r_per_channel,
+    Y_true, Y_pred, ...) -- see results.py's module docstring for the schema.
+    """
+    sub_str = subject if isinstance(subject, str) else f"Sub{subject}"
+    return eelbrain.load.unpickle(f"results/{pickle_folder}/{sub_str}__{model}__{feature_set}.pkl")
+
+
+def find_representative_example(model, feature_set='acoustic_and_surprisal', n_subjects=20,
+                                 pickle_folder='baselines'):
+    """Pick a (subject, channel) pair for `model`/`feature_set` to use in a
+    representative single-trial figure (paper §4.4, Figures 3/4) rather than
+    hand-picking one: the subject/channel combination with the single highest
+    r_per_channel value across every available subject. Returns
+    (subject_idx, channel_idx, r_value), or raises FileNotFoundError if no
+    pickles exist for this model/feature_set (has it been run into
+    `pickle_folder` yet?).
+    """
+    best = None  # (r, subject_idx, channel_idx)
+    for sub in range(1, n_subjects + 1):
+        try:
+            data = load_result(model, sub, feature_set, pickle_folder)
+        except FileNotFoundError:
+            continue
+        r_per_channel = np.asarray(data['r_per_channel'])
+        ch = int(np.argmax(r_per_channel))
+        r = float(r_per_channel[ch])
+        if best is None or r > best[0]:
+            best = (r, sub, ch)
+
+    if best is None:
+        raise FileNotFoundError(
+            f"No pickles found for model='{model}', feature_set='{feature_set}' under "
+            f"results/{pickle_folder}/ -- has this model been run into that folder yet?")
+
+    r, sub, ch = best
+    return sub, ch, r
 
 
 def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',
