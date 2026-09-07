@@ -7,6 +7,14 @@ per script run and reuses it across every fold/feature_set/variant that
 touches that subject -- e.g. paradigm 3's 5 folds all draw from the same 20
 subjects, so PreparedSubject must be built 20 times total, not 100.
 
+SubjectCache is also shared across CONCURRENT specs when run_common.py runs
+its multi-architecture sweep (--max-workers > 1): several threads can call
+prepared()/dataset() for the same subject at close to the same time. Both
+methods are guarded by one lock so a cache miss is resolved by exactly one
+thread -- without it, two threads racing on the same miss would both build
+(and discard) a redundant PreparedSubject/TRFDataset instead of the second
+just reading what the first already stored.
+
 MultiSubjectWindowDataset builds a flat window index spanning windows from
 multiple subjects' TRFDatasets, using TRFDataset.windows_for_trial(trial_idx)
 per (subject, trial_idx) key. Windows never cross trial boundaries (that
@@ -17,6 +25,7 @@ surface is introduced.
 """
 
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -37,21 +46,28 @@ class SubjectCache:
         self.debug = debug
         self._prepared = {}     # subject -> PreparedSubject
         self._datasets = {}      # (subject, feature_set, window_samples, hop_samples) -> TRFDataset
+        # RLock, not Lock: dataset() calls prepared() while already holding
+        # this lock (nested acquire by the SAME thread) -- a plain Lock
+        # would self-deadlock there. RLock allows that while still blocking
+        # OTHER threads exactly like a plain Lock would.
+        self._lock = threading.RLock()
 
     def prepared(self, subject):
-        if subject not in self._prepared:
-            eeg_path = self.config.paths.eeg_dir / self.config.eeg_filename_pattern.format(subject=subject)
-            eeg_data = utils.load_subject_raw_eeg(
-                eeg_path, subject, self.config.trial_to_stimulus.get(subject))
-            self._prepared[subject] = PreparedSubject(subject, eeg_data, self.config, debug=self.debug)
-        return self._prepared[subject]
+        with self._lock:
+            if subject not in self._prepared:
+                eeg_path = self.config.paths.eeg_dir / self.config.eeg_filename_pattern.format(subject=subject)
+                eeg_data = utils.load_subject_raw_eeg(
+                    eeg_path, subject, self.config.trial_to_stimulus.get(subject))
+                self._prepared[subject] = PreparedSubject(subject, eeg_data, self.config, debug=self.debug)
+            return self._prepared[subject]
 
     def dataset(self, subject, feature_set, window_samples, hop_samples):
         key = (subject, feature_set, window_samples, hop_samples)
-        if key not in self._datasets:
-            self._datasets[key] = self.prepared(subject).to_dataset(
-                feature_set, window_samples=window_samples, hop_samples=hop_samples)
-        return self._datasets[key]
+        with self._lock:
+            if key not in self._datasets:
+                self._datasets[key] = self.prepared(subject).to_dataset(
+                    feature_set, window_samples=window_samples, hop_samples=hop_samples)
+            return self._datasets[key]
 
     def datasets_for_keys(self, keys, feature_set, window_samples, hop_samples):
         """{subject: TRFDataset} for every subject appearing in `keys` (the
