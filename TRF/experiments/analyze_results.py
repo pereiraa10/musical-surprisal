@@ -21,6 +21,8 @@ from IPython.display import display
 import eelbrain
 import mne
 
+from model_names import format_model_name, FEATURE_SET_LABELS
+
 # Candidate montages to resolve scalp positions from channel *names* alone
 # (the pickle schema doesn't save real electrode positions) -- mirrors
 # results.py's _CANDIDATE_MONTAGES / _build_sensor fallback list, kept
@@ -70,8 +72,8 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
     spacing = 3
     centers = []
     legend_handles = [
-        Patch(facecolor=colors[0], edgecolor='none', label='Acoustic (envelope + onsets)'),
-        Patch(facecolor=colors[1], edgecolor='none', label='Full (+ surprisal + entropy)')
+        Patch(facecolor=colors[0], edgecolor='none', label=FEATURE_SET_LABELS['acoustic']),
+        Patch(facecolor=colors[1], edgecolor='none', label=FEATURE_SET_LABELS['acoustic_and_surprisal'])
     ]
 
     stats_rows = []
@@ -165,7 +167,7 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
                                                 n_permutations=10000, two_tailed=True)
             sig_label = '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else 'ns'
             y_bracket = max(r_acoustic_per_sub.max(), r_full_per_sub.max()) + 0.005
-            stats_rows.append({'model': model_name,'acoustic_mean_r': acoustic_mean, 'full_mean_r': full_mean, 'p_val': p_val, 'mean_diff': mean_diff})
+            stats_rows.append({'model': format_model_name(model_name),'acoustic_mean_r': acoustic_mean, 'full_mean_r': full_mean, 'p_val': p_val, 'mean_diff': mean_diff})
             ax.plot([pos[0], pos[0], pos[1], pos[1]],
                     [y_bracket - 0.003, y_bracket, y_bracket, y_bracket - 0.003],
                     color='black', linewidth=1.0)
@@ -182,10 +184,11 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
               f"{no_trial_r_models} -- these subjects excluded from that model's mean r")
 
     ax.set_xticks(centers)
-    ax.set_xticklabels(plotted_models, fontsize=11)
+    ax.set_xticklabels([format_model_name(m) for m in plotted_models], fontsize=9)
     ax.set_xlim(-0.5, spacing * len(plotted_models) - 0.5)
+    ax.set_ylim(-0.01, 0.15)
     ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
-    ax.set_title(f'Comparison across models', fontsize=13)
+    ax.set_title(f'Comparison Across Models', fontsize=13)
     ax.axhline(0, color='gray', linewidth=0.8, linestyle='--', alpha=0.5)
 
     ax.legend(handles=legend_handles, loc='upper left')
@@ -216,7 +219,7 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
             offset = (m_idx - (n_models - 1) / 2) * bar_width
             ax2.bar(x + offset, heights, width=bar_width,
                     color=model_palette[m_idx % len(model_palette)],
-                    label=model_name, edgecolor='white', linewidth=0.5)
+                    label=format_model_name(model_name), edgecolor='white', linewidth=0.5)
 
         ax2.set_xticks(x)
         ax2.set_xticklabels([f'Sub{sub:02d}' for sub in all_subs], rotation=45, ha='right', fontsize=9)
@@ -226,6 +229,46 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
         ax2.legend(loc='upper right', fontsize=9)
         plt.tight_layout()
         plt.show()
+
+    # ── Figure 3 – Dumbbell plot: acoustic -> full mean r, ranked by acoustic
+    # performance (highest at top). X-axis is deliberately zoomed to
+    # [0.035, 0.060] (rather than starting at 0) so the acoustic->full shift,
+    # which is tiny relative to the full 0-0.15 range used above, is actually
+    # legible. Significance asterisks only (no numeric p/mean_diff -- those
+    # are in stats_df, printed above) from the same permutation_test used for
+    # the brackets in Figure 1.
+    if len(stats_df):
+        dumbbell_df = stats_df.sort_values('acoustic_mean_r', ascending=False).reset_index(drop=True)
+        n = len(dumbbell_df)
+        y = np.arange(n)[::-1]  # rank 0 (highest acoustic_mean_r) gets the largest y -> plotted at the top
+
+        fig3, ax3 = plt.subplots(figsize=(9, max(4, 0.6 * n + 1)))
+
+        for yi, row in zip(y, dumbbell_df.itertuples()):
+            ax3.plot([row.acoustic_mean_r, row.full_mean_r], [yi, yi],
+                     color='gray', linewidth=4, alpha=0.5, zorder=1, solid_capstyle='round')
+            sig_label = ('***' if row.p_val < 0.001 else '**' if row.p_val < 0.01
+                         else '*' if row.p_val < 0.05 else 'ns')
+            x_mid = (row.acoustic_mean_r + row.full_mean_r) / 2
+            ax3.text(x_mid, yi + 0.22, sig_label, ha='center', va='bottom',
+                     fontsize=10, fontweight='bold')
+
+        ax3.scatter(dumbbell_df['acoustic_mean_r'], y, color=colors[0], s=80,
+                    edgecolors='white', linewidths=0.7, zorder=3, label='Acoustic (envelope + onsets)')
+        ax3.scatter(dumbbell_df['full_mean_r'], y, color=colors[1], s=80,
+                    edgecolors='white', linewidths=0.7, zorder=3, label='Full (+ surprisal + entropy)')
+
+        ax3.set_yticks(y)
+        ax3.set_yticklabels(dumbbell_df['model'], fontsize=10)
+        ax3.set_ylim(-0.7, n - 0.3)
+        ax3.set_xlim(0.04, 0.060)
+        ax3.set_xlabel('Mean CV Correlation (r)', fontsize=12)
+        ax3.set_title('Acoustic → Full Model Comparison', fontsize=13)
+        ax3.grid(axis='x', linestyle='--', alpha=0.3, zorder=0)
+        ax3.legend(loc='lower right', fontsize=9)
+        plt.tight_layout()
+        plt.show()
+
     return stats_df
 
 
@@ -339,7 +382,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     ax.set_xticks([1, 2])
     ax.set_xticklabels(labels, fontsize=11)
     ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
-    ax.set_title(f'{model} Encoding Correlation\n(N = {n_subjects} subjects)', fontsize=13)
+    ax.set_title(f'{format_model_name(model)} Encoding Correlation\n(N = {n_subjects} subjects)', fontsize=13)
     ax.axhline(0, color='gray', linewidth=0.8, linestyle='--', alpha=0.5)
     ax.set_xlim(0.4, 2.6)
     plt.tight_layout()
@@ -358,7 +401,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     ax.set_xticks(range(n_subjects))
     ax.set_xticklabels(sub_labels, rotation=45, ha='right', fontsize=9)
     ax.set_ylabel('Δr (full − acoustic)')
-    ax.set_title(f'{model} Per-Subject Improvement from Adding Surprisal + Entropy\n(green = improvement, red = worse)')
+    ax.set_title(f'{format_model_name(model)} Per-Subject Improvement from Adding Surprisal + Entropy\n(green = improvement, red = worse)')
     ax.legend()
     plt.tight_layout()
     # plt.savefig('group_delta_r_per_subject.png', dpi=150)
@@ -377,7 +420,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     axes[0].axhline(r_diff_per_channel.mean(), color='black', linestyle='--', linewidth=1.2,
                     label=f'Mean = {r_diff_per_channel.mean():.4f}')
     axes[0].set_ylabel('Mean Δr across subjects')
-    axes[0].set_title(f'{model} Per-Channel Group Δr (full − acoustic)')
+    axes[0].set_title(f'{format_model_name(model)} Per-Channel Group Δr (full − acoustic)')
     axes[0].legend()
 
     # Bottom: -log10(p_fdr) per channel with significance threshold line
@@ -386,7 +429,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     axes[1].axhline(-np.log10(0.05), color='red',    linestyle='--', linewidth=1.2, label='FDR p = 0.05')
     axes[1].axhline(-np.log10(0.01), color='orange', linestyle='--', linewidth=1.2, label='FDR p = 0.01')
     axes[1].set_ylabel('−log₁₀(p_FDR)')
-    axes[1].set_title(f'{model} Per-Channel Significance of Improvement (FDR-corrected permutation test)')
+    axes[1].set_title(f'{format_model_name(model)} Per-Channel Significance of Improvement (FDR-corrected permutation test)')
     axes[1].set_xticks(range(n_channels))
     axes[1].set_xticklabels(channel_names, rotation=90, fontsize=7)
     axes[1].legend()
@@ -408,7 +451,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     ax.set_xticks(x_sub)
     ax.set_xticklabels(sub_labels, rotation=45, ha='right', fontsize=9)
     ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
-    ax.set_title(f'{model} Correlation by Subject and Feature Set', fontsize=13)
+    ax.set_title(f'{format_model_name(model)} Correlation by Subject and Feature Set', fontsize=13)
     ax.legend()
     plt.tight_layout()
     # plt.savefig('per_subject_by_feature_set.png', dpi=150)
@@ -428,7 +471,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     ax.set_xticks(x_ch)
     ax.set_xticklabels(channel_names, rotation=90, fontsize=7)
     ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
-    ax.set_title(f'{model} Correlation by Channel and Feature Set', fontsize=13)
+    ax.set_title(f'{format_model_name(model)} Correlation by Channel and Feature Set', fontsize=13)
     ax.legend()
     plt.tight_layout()
     # plt.savefig('per_channel_by_feature_set.png', dpi=150)
@@ -773,7 +816,7 @@ def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',
         ax_bar.set_xticklabels(plot_channels, rotation=90, fontsize=7)
         ax_bar.set_ylabel('Mean r (across subjects & trials)', fontsize=11)
         ax_bar.set_title(
-            f'{model} — Per-Channel Correlation ({feature_set}, N={len(all_r)} subjects)',
+            f'{format_model_name(model)} — Per-Channel Correlation ({feature_set}, N={len(all_r)} subjects)',
             fontsize=12)
 
         # ── Scalp topomap of the same per-channel means, true channel order/

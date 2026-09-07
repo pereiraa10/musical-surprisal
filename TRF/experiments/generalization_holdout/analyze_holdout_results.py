@@ -43,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare_models import permutation_test  # noqa: F401 (re-exported for callers)
 
 from results_io import BASE_RESULTS_DIR
+from model_names import format_model_name, format_feature_set_name
 
 _FILENAME_RE = re.compile(r'^(.+?)__(.+?)__(.+?)\.pkl$')
 
@@ -135,6 +136,8 @@ def verify_combine_holdout_results(combined_df, n_check=10, atol=1e-6, seed=42):
 # and 'transformer_simple_attn'; conv_simple and transformer_simple each have
 # exactly one registered variant, so their family name doubles as the label.
 
+# 'boosting_l1', 'mne_ridge_null_ridge', 'mne_ridge_ridge', 'sklearn_ridge_null_ridge', 'sklearn_ridge_ridge'
+
 PARADIGM_ORDER = [
     'null_baseline',
     'paradigm4_across_subject_across_stimulus',
@@ -155,10 +158,13 @@ MODEL_SPECS_FOR_ANALYSIS = [
     ('conv', 'linear', 'conv_linear'),
     ('conv', 'nonlinear', 'conv_nonlinear'),
     ('conv', 'separable', 'conv_separable'),
+    ('boosting', 'l1', 'boosting'),
+    ('mne_ridge', 'ridge', 'mne_ridge'),
     ('transformer', 'attn', 'transformer_attn'),
     ('conv_simple', 'nonlinear', 'conv_simple'),
     ('transformer_simple', 'attn', 'transformer_simple'),
 ]
+
 MODEL_TAG_TO_VARIANT = {}
 for _family, _variant, _label in MODEL_SPECS_FOR_ANALYSIS:
     MODEL_TAG_TO_VARIANT[f'{_family}_{_variant}'] = _label
@@ -167,7 +173,27 @@ for _family, _variant, _label in MODEL_SPECS_FOR_ANALYSIS:
 # 'conv_separable' deliberately excluded (ablation of 'nonlinear', not one of
 # the five architectures the paper compares) -- still in MODEL_TAG_TO_VARIANT
 # so it maps cleanly instead of showing up as an unmapped-tag warning.
-MODEL_VARIANTS = ['conv_linear', 'conv_nonlinear', 'transformer_attn', 'conv_simple', 'transformer_simple']
+MODEL_VARIANTS = ['boosting', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'transformer_attn', 'conv_simple', 'transformer_simple']
+
+# Fixed, qualitative per-model-variant color, keyed by name (not position) so
+# a given model is always the same color across figures/panels regardless of
+# subsetting or ordering of `model_variants` at call time. Used by
+# plot_ordered_generalization_line_plot -- deliberately NOT the
+# acoustic/acoustic_and_surprisal color dicts in plot_generalization_boxplots
+# / plot_null_and_memorization_gaps, which encode feature_set, not model
+# identity. Covers every label in MODEL_SPECS_FOR_ANALYSIS, including
+# 'sklearn_ridge'/'conv_separable' which aren't in the default MODEL_VARIANTS.
+MODEL_VARIANT_COLORS = {
+    'boosting': '#2a78d6',
+    'mne_ridge': '#eb6834',
+    'sklearn_ridge': '#c9a227',
+    'conv_linear': '#1baf7a',
+    'conv_nonlinear': '#eda100',
+    'conv_separable': '#7f7f7f',
+    'transformer_attn': '#4a3aa7',
+    'conv_simple': '#e87ba4',
+    'transformer_simple': '#e34948',
+}
 
 
 def build_subj_r(combined_holdout_df, model_variants=MODEL_VARIANTS):
@@ -215,6 +241,52 @@ def subj_series(subj_r, paradigm, variant, feature_set):
     sub = subj_r[(subj_r['paradigm'] == paradigm) & (subj_r['model_variant'] == variant)
                  & (subj_r['feature_set'] == feature_set)]
     return sub.set_index('subject')['r']
+
+
+def paradigm4_vs_null_matched(subj_r, variant, feature_set):
+    """Paradigm 4 (full n=20) mean r subsetted down to the null-baseline's
+    subject set, plus the permutation p-value for that matched comparison
+    against the null baseline -- factored out of `build_main_results_table`
+    (which uses this exact computation for its 'Paradigm 4 (matched, n=...)'
+    / 'p (Paradigm 4 vs. null, matched n)' columns) so any other caller
+    reuses the identical subject intersection + `permutation_test` call
+    (default seed=42) instead of a second, potentially-drifting
+    implementation of the same subsampling. `plot_ordered_generalization_line_plot`'s
+    significance markers are built from this.
+
+    Returns (matched_r, matched_n, p_val), or (nan, 0, nan) if there's no
+    subject overlap between null_baseline and paradigm4 for this
+    (variant, feature_set) -- same no-overlap behavior as
+    `build_main_results_table`.
+    """
+    null_s = subj_series(subj_r, 'null_baseline', variant, feature_set)
+    p4_s = subj_series(subj_r, 'paradigm4_across_subject_across_stimulus', variant, feature_set)
+    common = sorted(set(null_s.index) & set(p4_s.index))
+    if not common:
+        return np.nan, 0, np.nan
+    p4_matched = p4_s.loc[common]
+    _, p_val = permutation_test(null_s.loc[common].values, p4_matched.values)
+    return p4_matched.mean(), len(common), p_val
+
+
+def paradigm4_vs_null_pvalues(subj_r, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
+    """`paradigm4_vs_null_matched`'s p-value over every (model_variant,
+    feature_set) combo, as the `p4_significance` table
+    `plot_ordered_generalization_line_plot` expects. A combo with no
+    null-baseline/paradigm4 subject overlap is omitted (rather than a NaN
+    row), matching `paradigm4_vs_null_matched`'s own no-overlap behavior.
+
+    Returns a DataFrame with columns ['model_variant', 'feature_set',
+    'p_value'].
+    """
+    rows = []
+    for variant in model_variants:
+        for fs in feature_sets:
+            _, matched_n, p_val = paradigm4_vs_null_matched(subj_r, variant, fs)
+            if matched_n == 0:
+                continue
+            rows.append({'model_variant': variant, 'feature_set': fs, 'p_value': p_val})
+    return pd.DataFrame(rows)
 
 
 def bootstrap_ci_diff(x, y, n_boot=10000, ci=0.95, seed=0):
@@ -342,11 +414,141 @@ def plot_generalization_boxplots(subj_r, model_variants=MODEL_VARIANTS, paradigm
         ax.set_xticks(range(len(paradigm_order)))
         ax.set_xticklabels([paradigm_labels[p] for p in paradigm_order])
         ax.axhline(0, color='gray', lw=0.8, ls='--')
-        ax.set_title(f"model_variant = {variant}")
+        ax.set_title(format_model_name(variant))
         ax.set_xlabel("paradigm (easy → hard)")
     axes[0].set_ylabel("subject-level mean r")
     handles = [plt.Rectangle((0, 0), 1, 1, facecolor=colors[fs], alpha=0.6, label=fs) for fs in feature_sets]
     axes[-1].legend(handles=handles, loc='upper left')
+    plt.tight_layout()
+    return fig
+
+
+def plot_ordered_generalization_line_plot(subj_r, model_variants=MODEL_VARIANTS, paradigm_order=PARADIGM_ORDER,
+                                           paradigm_labels=PARADIGM_LABELS, feature_sets=FEATURE_SETS,
+                                           p4_significance=None):
+    """Companion to `plot_generalization_boxplots`: same underlying subj_r /
+    paradigm structure, but one line per model_variant (tracking mean r
+    across the paradigm difficulty gradient) instead of one boxplot panel
+    per model_variant -- a more concise view for seeing at a glance (1)
+    which models perform best overall, (2) that performance stays above the
+    null baseline even at the hardest paradigm, and (3) that it stays below
+    the paradigm-1 memorization ceiling.
+
+    One subplot per feature_set (sharey=True, mirroring
+    plot_generalization_boxplots' panel/figsize pattern), paradigms on the
+    x-axis in `paradigm_order`/`paradigm_labels`. Each model_variant's line
+    uses a fixed color from MODEL_VARIANT_COLORS (keyed by name, so the same
+    model is the same color in both panels) and is direct-labeled at the
+    right edge of the last panel instead of using a legend. A paradigm with
+    no data for a given (variant, feature_set) leaves a genuine gap in that
+    line -- it is NOT interpolated across (built via a NaN-padded array,
+    which matplotlib's `plot` naturally breaks the line at).
+
+    `p4_significance`, if given, marks each model's paradigm-4 point hollow
+    (white face, thicker colored edge) plus a small "n.s. (p=...)" label
+    when Paradigm 4 (matched n, vs. null) is NOT significant -- see
+    `paradigm4_vs_null_pvalues` for how to build it. It's a DataFrame with
+    columns ['model_variant', 'feature_set', 'p_value'] (that function's
+    return shape), or a plain dict keyed by (model_variant, feature_set) ->
+    p_value. If `p4_significance` is None (default), every paradigm-4 point
+    is left as a plain filled marker and significance is simply not shown --
+    # TODO: wire up p4_significance (e.g. via paradigm4_vs_null_pvalues(subj_r))
+    # once a caller wants the significance markers; not auto-computed here
+    # so this function stays a pure plot of `subj_r` with no dependency on
+    # re-deriving the matched-n subsample.
+
+    Returns the Figure (does not call plt.show()).
+    """
+    if isinstance(p4_significance, pd.DataFrame):
+        p4_lookup = {(row.model_variant, row.feature_set): row.p_value
+                     for row in p4_significance.itertuples()}
+    elif p4_significance is not None:
+        p4_lookup = dict(p4_significance)
+    else:
+        p4_lookup = {}
+
+    # Paradigm-4's position in paradigm_order -- found by its PARADIGM_LABELS
+    # label ('paradigm4') rather than hardcoding the full key name, so this
+    # keeps working if PARADIGM_ORDER's key strings ever change.
+    p4_key = next((p for p in paradigm_order if paradigm_labels.get(p) == 'paradigm4'), None)
+    p4_idx = paradigm_order.index(p4_key) if p4_key is not None else None
+
+    fig, axes = plt.subplots(1, len(feature_sets), figsize=(7 * len(feature_sets), 6), sharey=True)
+    if len(feature_sets) == 1:
+        axes = [axes]
+
+    x = np.arange(len(paradigm_order))
+    for panel_idx, (ax, fs) in enumerate(zip(axes, feature_sets)):
+        for variant in model_variants:
+            color = MODEL_VARIANT_COLORS.get(variant, 'gray')
+            vdf = subj_r[(subj_r['model_variant'] == variant) & (subj_r['feature_set'] == fs)]
+            # Mean over every available subject per paradigm -- deliberately
+            # the FULL subject set (n=20 where available), not the
+            # null-matched subsample p4_significance's p-value is computed
+            # over. The line position and the paradigm-4 significance marker
+            # are two different quantities on purpose: don't "fix" this into
+            # a single matched-n mean later.
+            means = vdf.groupby('paradigm', observed=True)['r'].mean()
+            y = np.array([means.get(p, np.nan) for p in paradigm_order])
+            if np.all(np.isnan(y)):
+                continue
+
+            ax.plot(x, y, marker='o', color=color, linewidth=2, markersize=6, zorder=3)
+
+            if p4_idx is not None and not np.isnan(y[p4_idx]):
+                p_val = p4_lookup.get((variant, fs))
+                if p_val is not None and p_val >= 0.05:
+                    ax.scatter([p4_idx], [y[p4_idx]], s=70, facecolor='white', edgecolor=color,
+                               linewidths=2.2, zorder=4)
+                    ax.annotate(f'n.s. (p={p_val:.2f})', xy=(p4_idx, y[p4_idx]),
+                                xytext=(p4_idx + 0.12, y[p4_idx]), fontsize=7, color=color,
+                                va='center', ha='left', zorder=5)
+                # else: significant (or unknown, p4_lookup empty) -- leave the
+                # plain filled marker from the line above as-is.
+
+        ax.set_xticks(x)
+        ax.set_xticklabels([paradigm_labels[p] for p in paradigm_order])
+        ax.axhline(0, color='gray', lw=0.8, ls='--')
+        ax.set_title(format_feature_set_name(fs))
+        ax.set_xlabel("paradigm (easy → hard)")
+    axes[0].set_ylabel("subject-level mean r")
+
+    # Direct-label the last panel: format_model_name(variant) at the y-value
+    # of that model's own rightmost plotted point in this panel's
+    # feature_set, colored to match its line, instead of a legend.
+    last_ax = axes[-1]
+    last_fs = feature_sets[-1]
+    label_targets = []  # (variant, y_val)
+    for variant in model_variants:
+        vdf = subj_r[(subj_r['model_variant'] == variant) & (subj_r['feature_set'] == last_fs)]
+        means = vdf.groupby('paradigm', observed=True)['r'].mean()
+        present = [p for p in paradigm_order if p in means.index]
+        if present:
+            label_targets.append((variant, means[present[-1]]))
+
+    if label_targets:
+        x_label = len(paradigm_order) - 1 + 0.15
+        last_ax.set_xlim(last_ax.get_xlim()[0], len(paradigm_order) - 1 + 2.2)  # room for labels
+
+        # 12pt is a rendering unit, not a data unit -- do the greedy min-gap
+        # decluttering in pixel space via transData, then convert the
+        # adjusted positions back to data coords for placement.
+        fig.canvas.draw()
+        min_gap_px = 12
+        order = sorted(range(len(label_targets)), key=lambda i: label_targets[i][1])
+        px_y = [last_ax.transData.transform((x_label, label_targets[i][1]))[1] for i in order]
+        for k in range(1, len(px_y)):
+            if px_y[k] - px_y[k - 1] < min_gap_px:
+                px_y[k] = px_y[k - 1] + min_gap_px
+
+        inv = last_ax.transData.inverted()
+        for k, i in enumerate(order):
+            variant, _true_y = label_targets[i]
+            _, y_data = inv.transform((x_label, px_y[k]))
+            last_ax.text(x_label, y_data, format_model_name(variant),
+                         color=MODEL_VARIANT_COLORS.get(variant, 'gray'),
+                         fontsize=9, fontweight='bold', va='center', ha='left')
+
     plt.tight_layout()
     return fig
 
@@ -386,7 +588,7 @@ def plot_null_and_memorization_gaps(subj_r, model_variants=MODEL_VARIANTS, featu
                 continue
             means = [s.loc[common].mean() for s in series]
             ax.plot(range(3), means, marker='o', color=color, linestyle=fs_linestyle[fs],
-                    label=f'{variant} ({fs})', linewidth=2, markersize=6)
+                    label=f'{format_model_name(variant)} ({fs})', linewidth=2, markersize=6)
             rows.append({
                 'model_variant': variant, 'feature_set': fs, 'n_subjects': len(common),
                 'null_r': means[0], 'paradigm4_r': means[1], 'paradigm1_r': means[2],
@@ -443,17 +645,23 @@ def build_main_results_table(subj_r, di_liberto_df, model_variants=MODEL_VARIANT
             row['Paradigm 3 (across-subj, within-stim)'] = p3_s.mean() if len(p3_s) else np.nan
             row['Paradigm 4 (full, n=20)'] = p4_s.mean() if len(p4_s) else np.nan
 
-            common = sorted(set(null_s.index) & set(p4_s.index))
-            if common:
-                p4_matched = p4_s.loc[common]
-                row[f'Paradigm 4 (matched, n={len(common)})'] = p4_matched.mean()
-                _, p_val = permutation_test(null_s.loc[common].values, p4_matched.values)
-                row['p (Paradigm 4 vs. null, matched n)'] = p_val
-            else:
-                row['Paradigm 4 (matched, n=?)'] = np.nan
-                row['p (Paradigm 4 vs. null, matched n)'] = np.nan
+            matched_r, matched_n_row, p_val = paradigm4_vs_null_matched(subj_r, variant, fs)
+            row['_matched_r'] = matched_r
+            row['_matched_n'] = matched_n_row
+            row['p (Paradigm 4 vs. null, matched n)'] = p_val
 
             rows.append(row)
+
+        # Matched n is fixed by the null-baseline subject set, so it's the same
+        # for every variant that has any null-baseline data at all -- take the
+        # max over variants (0 for a variant with no null-baseline pkls yet,
+        # e.g. boosting) so the column name mirrors 'Paradigm 4 (full, n=20)'
+        # instead of embedding a per-row n (which produced a separate,
+        # always-empty column for any variant with zero overlap).
+        matched_n = max((row['_matched_n'] for row in rows), default=0)
+        for row in rows:
+            row[f'Paradigm 4 (matched, n={matched_n})'] = row.pop('_matched_r')
+            del row['_matched_n']
         tables[fs] = pd.DataFrame(rows).round(4)
     return tables
 
