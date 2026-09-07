@@ -15,9 +15,17 @@ Purpose: can the model adapt to new brains listening to already-seen
 content? The standard leave-subjects-out test.
 
 Usage:
-    python run_paradigm3_across_subject_within_stimulus.py                  # all 5 folds
+    python run_paradigm3_across_subject_within_stimulus.py                  # all 5 folds (conv)
     python run_paradigm3_across_subject_within_stimulus.py --fold 2         # just fold 2
     python run_paradigm3_across_subject_within_stimulus.py --smoke-test     # fast wiring check
+    python run_paradigm3_across_subject_within_stimulus.py
+        # default: runs every (architecture, variant) spec in model_registry.MODEL_SPECS
+        # (e.g. conv/linear, conv/nonlinear, transformer/attn) concurrently, sharing one
+        # SubjectCache -- no need to pick a model_registry key yourself
+    python run_paradigm3_across_subject_within_stimulus.py --model-family transformer
+        # restrict to one architecture (model_registry.MODEL_REGISTRY) instead of the full sweep
+    python run_paradigm3_across_subject_within_stimulus.py --max-workers 1
+        # run the sweep sequentially instead of concurrently (debugging / low-memory machines)
 """
 
 import sys
@@ -42,7 +50,7 @@ def main():
     folds = paradigm3_across_subject_within_stimulus(config, manifest)
     cache = SubjectCache(config, debug=args.smoke_test)
 
-    run_all_folds(PARADIGM_NAME, folds, config, cache, args, model_family='conv')
+    run_all_folds(PARADIGM_NAME, folds, config, cache, args)
 
 
 if __name__ == '__main__':

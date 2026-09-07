@@ -15,6 +15,14 @@ compared against.
 Usage:
     python run_paradigm1_memorization_ceiling.py                 # full run, both variants, all feature_sets
     python run_paradigm1_memorization_ceiling.py --smoke-test     # fast wiring check
+    python run_paradigm1_memorization_ceiling.py
+        # default: runs every (architecture, variant) spec in model_registry.MODEL_SPECS
+        # (e.g. conv/linear, conv/nonlinear, transformer/attn) concurrently, sharing one
+        # SubjectCache -- no need to pick a model_registry key yourself
+    python run_paradigm1_memorization_ceiling.py --model-family transformer
+        # restrict to one architecture (model_registry.MODEL_REGISTRY) instead of the full sweep
+    python run_paradigm1_memorization_ceiling.py --max-workers 1
+        # run the sweep sequentially instead of concurrently (debugging / low-memory machines)
 """
 
 import sys
@@ -39,7 +47,7 @@ def main():
     fold = paradigm1_memorization_ceiling(config, manifest)
     cache = SubjectCache(config, debug=args.smoke_test)
 
-    run_all_folds(PARADIGM_NAME, [fold], config, cache, args, model_family='conv')
+    run_all_folds(PARADIGM_NAME, [fold], config, cache, args)
 
 
 if __name__ == '__main__':

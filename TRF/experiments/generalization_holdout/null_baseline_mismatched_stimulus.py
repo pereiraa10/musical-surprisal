@@ -46,10 +46,14 @@ phrase) could in principle produce a spuriously-correlated "wrong" pair
 even though the index-level mismatch is correct.
 
 Usage:
-    python null_baseline_mismatched_stimulus.py                  # all 5 folds
-    python null_baseline_mismatched_stimulus.py --variants nonlinear   # validate one architecture
+    python null_baseline_mismatched_stimulus.py                  # all 5 folds (conv, nonlinear)
+    python null_baseline_mismatched_stimulus.py --variants nonlinear   # validate one variant
     python null_baseline_mismatched_stimulus.py --n-null-draws 50      # more null draws
     python null_baseline_mismatched_stimulus.py --smoke-test     # fast wiring check
+    python null_baseline_mismatched_stimulus.py --model-family transformer
+        # same mismatched-stimulus control, but training StimToEEGTransformer instead
+        # of StimToEEG -- writes transformer_null_attn pickles, tagged distinctly from
+        # both paradigm3's transformer_attn and the default conv_null_nonlinear.
 """
 
 import pickle
@@ -70,6 +74,7 @@ from TRF_conv import _to_tensor
 from manifest import build_manifest, index_by_subject
 from splits import paradigm3_across_subject_within_stimulus
 from dataset_pool import SubjectCache
+from model_registry import MODEL_REGISTRY
 from run_common import build_arg_parser, run_all_folds
 
 PARADIGM_NAME = 'null_baseline'
@@ -306,7 +311,14 @@ def main():
                               f'eval time to build the null r distribution (default: '
                               f'{DEFAULT_N_NULL_DRAWS}; shrunk under --smoke-test).')
     args = parser.parse_args(sys.argv[1:])
-    args.variants = args.variants if '--variants' in sys.argv else 'nonlinear'
+    # This script always tests exactly ONE architecture (never the full
+    # multi-architecture sweep run_common.py now defaults to elsewhere) --
+    # --model-family defaults to None from build_arg_parser now, so pin the
+    # old implicit default ('conv') back here before resolving --variants.
+    if args.model_family is None:
+        args.model_family = 'conv'
+    if args.variants is None:
+        args.variants = MODEL_REGISTRY[args.model_family]['default_null_variant']
     config = load_config(cli_args=sys.argv[1:])
     manifest = build_manifest(config)
 
@@ -337,7 +349,8 @@ def main():
         manifest, config.sfreq, n_null_draws, base_seed=seed_holder['seed'])
 
     saved_paths = run_all_folds(
-        PARADIGM_NAME, folds, config, cache, args, model_family='conv_null',
+        PARADIGM_NAME, folds, config, cache, args,
+        model_family=f'{args.model_family}_null', architecture=args.model_family,
         extra_meta_base={'null_baseline': True, 'mismatch_strategy': MISMATCH_STRATEGY_DESC},
         make_window_dataset_cls=make_window_dataset_cls,
         compute_null_stats=compute_null_stats,
