@@ -17,24 +17,37 @@ permutation_test is reused as-is from compare_models (identical
 implementation to analyze_results.permutation_test).
 """
 
+import itertools
 import pickle
 import re
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
+from scipy import stats as sstats
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # experiments/, not a package
+# generalization_holdout/ itself: needed for `from results_io import ...`
+# below when this module is imported as `generalization_holdout.
+# analyze_holdout_results` (e.g. from a notebook one level up) rather than
+# run directly -- run directly, Python auto-adds a script's own directory to
+# sys.path[0], which is what every run_paradigmN_*.py / null_baseline_*.py
+# script in this package silently relies on for its own sibling imports
+# (dataset_pool, splits, model_registry, ...); imported as a submodule, that
+# auto-add doesn't happen, so it's inserted explicitly here instead.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from compare_models import permutation_test  # noqa: F401 (re-exported for callers)
 
-# from results_io import BASE_RESULTS_DIR
+from results_io import BASE_RESULTS_DIR
 
 _FILENAME_RE = re.compile(r'^(.+?)__(.+?)__(.+?)\.pkl$')
 
 
-def combine_holdout_results(results_dir=None, models=None):  #changed from BASE_RESULTS_DIR to None so i can run this outside the folder
+def combine_holdout_results(results_dir=BASE_RESULTS_DIR, models=None):
     """Load every `*__*__*.pkl` under `results_dir` (recursively, so it
     covers every paradigm/fold subdirectory) into a long-format DataFrame:
     one row per (subject, channel), with paradigm/fold/model/feature_set/r
@@ -108,6 +121,499 @@ def verify_combine_holdout_results(combined_df, n_check=10, atol=1e-6, seed=42):
         got_r = df_rows['r'].to_numpy()
         assert np.allclose(got_r, expected_r, atol=atol), f"mismatch for {path}"
     print(f"verify_combine_holdout_results: {len(sample_paths)} pickles checked, all match")
+
+
+# ── Paradigm/model canonicalization + subject-level aggregation ──────────────
+#
+# Moved here from generalization_holdout_review.ipynb's "Summary of Results"
+# section (unchanged in behavior) so paper_figures.ipynb and any other
+# notebook can import this analysis layer instead of re-deriving it. See that
+# notebook's own inline comments (preserved below) for the reasoning behind
+# each design choice -- summarized: model_registry.py has FOUR architecture
+# families (conv, transformer, conv_simple, transformer_simple), so a
+# prefix-strip of '^(conv|transformer)_' mishandles 'conv_simple_nonlinear'
+# and 'transformer_simple_attn'; conv_simple and transformer_simple each have
+# exactly one registered variant, so their family name doubles as the label.
+
+PARADIGM_ORDER = [
+    'null_baseline',
+    'paradigm4_across_subject_across_stimulus',
+    'paradigm3_across_subject_within_stimulus',
+    'paradigm2_within_subject_across_stimulus',
+    'paradigm1_memorization_ceiling',
+]
+PARADIGM_LABELS = {
+    'null_baseline': 'null',
+    'paradigm4_across_subject_across_stimulus': 'paradigm4',
+    'paradigm3_across_subject_within_stimulus': 'paradigm3',
+    'paradigm2_within_subject_across_stimulus': 'paradigm2',
+    'paradigm1_memorization_ceiling': 'paradigm1',
+}
+FEATURE_SETS = ['acoustic', 'acoustic_and_surprisal']
+
+MODEL_SPECS_FOR_ANALYSIS = [
+    ('conv', 'linear', 'conv_linear'),
+    ('conv', 'nonlinear', 'conv_nonlinear'),
+    ('conv', 'separable', 'conv_separable'),
+    ('transformer', 'attn', 'transformer_attn'),
+    ('conv_simple', 'nonlinear', 'conv_simple'),
+    ('transformer_simple', 'attn', 'transformer_simple'),
+]
+MODEL_TAG_TO_VARIANT = {}
+for _family, _variant, _label in MODEL_SPECS_FOR_ANALYSIS:
+    MODEL_TAG_TO_VARIANT[f'{_family}_{_variant}'] = _label
+    MODEL_TAG_TO_VARIANT[f'{_family}_null_{_variant}'] = _label
+
+# 'conv_separable' deliberately excluded (ablation of 'nonlinear', not one of
+# the five architectures the paper compares) -- still in MODEL_TAG_TO_VARIANT
+# so it maps cleanly instead of showing up as an unmapped-tag warning.
+MODEL_VARIANTS = ['conv_linear', 'conv_nonlinear', 'transformer_attn', 'conv_simple', 'transformer_simple']
+
+
+def build_subj_r(combined_holdout_df, model_variants=MODEL_VARIANTS):
+    """Collapse `combine_holdout_results`'s channel-level long df to one row
+    per (paradigm, model_variant, feature_set, subject) -- the unit of
+    replication for every stat/plot below (paper §3.5: channels within a
+    subject are correlated, so channel-level n would overstate power).
+
+    Folds are pooled per subject first (`subj_fold_r`) so paradigm 2 (same
+    subject retested in every song-rotation fold) collapses to one number per
+    subject instead of one per (subject, fold); paradigms with subject-disjoint
+    folds (null/3/4) pass straight through since each subject only ever
+    appears in one fold. Returns subj_r with an ordered categorical
+    `paradigm` column (PARADIGM_ORDER) and rows restricted to `model_variants`.
+    """
+    df = combined_holdout_df.copy()
+    df['model_variant'] = df['model_tag'].map(MODEL_TAG_TO_VARIANT)
+    unmapped = df.loc[df['model_variant'].isna(), 'model_tag'].unique()
+    if len(unmapped):
+        print(f"[warn] {len(unmapped)} model_tag(s) not in MODEL_TAG_TO_VARIANT, dropped from "
+              f"model_variant analysis: {sorted(unmapped)}")
+
+    subj_fold_r = (
+        df.groupby(['paradigm', 'fold', 'model_tag', 'model_variant', 'feature_set', 'subject', 'subject_type'],
+                    observed=True)['r']
+        .mean()
+        .reset_index()
+    )
+    subj_r = (
+        subj_fold_r
+        .groupby(['paradigm', 'model_tag', 'model_variant', 'feature_set', 'subject', 'subject_type'], observed=True)['r']
+        .mean()
+        .reset_index()
+        .dropna(subset=['model_variant'])
+    )
+    subj_r = subj_r[subj_r['model_variant'].isin(model_variants)]
+    subj_r['paradigm'] = pd.Categorical(subj_r['paradigm'], categories=PARADIGM_ORDER, ordered=True)
+    return subj_r
+
+
+def subj_series(subj_r, paradigm, variant, feature_set):
+    """subj_r rows for one (paradigm, model_variant, feature_set), as a
+    pandas Series of r indexed by subject -- the building block every paired
+    comparison below uses to align two conditions by subject."""
+    sub = subj_r[(subj_r['paradigm'] == paradigm) & (subj_r['model_variant'] == variant)
+                 & (subj_r['feature_set'] == feature_set)]
+    return sub.set_index('subject')['r']
+
+
+def bootstrap_ci_diff(x, y, n_boot=10000, ci=0.95, seed=0):
+    """95% bootstrap CI for mean(x) - mean(y), resampling subject positions
+    jointly (x and y must already be aligned to the same subject order)."""
+    rng = np.random.default_rng(seed)
+    n = len(x)
+    idx = rng.integers(0, n, size=(n_boot, n))
+    diffs = x[idx].mean(axis=1) - y[idx].mean(axis=1)
+    lo, hi = np.percentile(diffs, [(1 - ci) / 2 * 100, (1 + ci) / 2 * 100])
+    return lo, hi
+
+
+def cohens_d_paired(x, y):
+    """Paired Cohen's d_z = mean(x - y) / std(x - y, ddof=1)."""
+    diff = x - y
+    sd = diff.std(ddof=1)
+    return diff.mean() / sd if sd > 0 else np.nan
+
+
+def variance_components(df_subset):
+    """Fit r ~ 1 with subject, channel, and (if >1 fold present) fold as
+    crossed variance components on a channel-level df_subset (one row per
+    subject x channel x fold, e.g. one (paradigm, model_variant, feature_set)
+    slice of combined_holdout_df). subject and channel are crossed, not
+    nested (every subject shares the same 64-channel montage), and
+    statsmodels' MixedLM doesn't support genuinely crossed random effects
+    directly -- the standard workaround is a single dummy top-level `groups`
+    column with each crossed factor folded into `vc_formula` instead
+    (documented statsmodels pattern for crossed random effects, e.g. the
+    Pastes/Batch-Cask example in their docs).
+
+    Returns a dict of variances (raw + percent of total) plus a `converged`
+    flag -- when a variance component's true value is near zero, REML
+    optimization can land on a boundary solution, so `converged` should be
+    checked before trusting a row's percentages at face value.
+    """
+    import statsmodels.formula.api as smf
+
+    data = df_subset.copy()
+    data['_grp'] = 'all'
+    vc_terms = {'subject': '0 + C(subject)', 'channel': '0 + C(channel)'}
+    if data['fold'].nunique() > 1:
+        vc_terms['fold'] = '0 + C(fold)'
+
+    model = smf.mixedlm('r ~ 1', data, groups=data['_grp'], vc_formula=vc_terms)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        result = model.fit(reml=True)
+
+    # statsmodels does not preserve vc_formula's dict order in result.vcomp --
+    # model.exog_vc.names is the authoritative order to zip against.
+    vc_names = list(getattr(model.exog_vc, 'names', vc_terms.keys()))
+    assert len(vc_names) == len(result.vcomp), \
+        f"variance_components: {len(vc_names)} vc names vs {len(result.vcomp)} vcomp estimates"
+    variances = dict(zip(vc_names, result.vcomp))
+    variances['residual'] = result.scale
+    total = sum(variances.values())
+
+    out = {f'{name}_var': val for name, val in variances.items()}
+    out.update({f'pct_{name}': (val / total * 100 if total > 0 else np.nan)
+                for name, val in variances.items()})
+    out['n_rows'] = len(data)
+    out['has_fold_component'] = 'fold' in vc_terms
+    out['converged'] = result.converged
+    return out
+
+
+ICC_TYPE = 'ICC(C,k)'
+
+
+def icc_subject_reliability(df_subset):
+    """ICC(C,k) (consistency, averaged-over-raters form) for subject-level
+    consistency across channels, on a channel-level df_subset. ICC(C,k) is
+    the right variant here: the same 64 channels are used for every subject
+    (not a random sample of raters drawn per subject, which would call for
+    the "A"/agreement form), and we want the reliability of the *mean over
+    all 64 channels*, which is exactly what subj_r's per-subject r already
+    is. High ICC(C,k) means a subject's goodness/badness is a real, stable
+    effect across channels; low ICC(C,k) means the per-channel r is mostly
+    noise and a good/bad subject ranking shouldn't be trusted at face value.
+
+    `df_subset` is pooled to one row per (subject, channel) internally
+    (fold-averaged first, for paradigms where a subject appears in multiple
+    folds, e.g. paradigm2 -- matching build_subj_r's own fold-pooling).
+
+    Returns (icc, ci95, pval). Requires `pingouin`.
+    """
+    import pingouin as pg
+
+    pooled = df_subset.groupby(['subject', 'channel'], observed=True)['r'].mean().reset_index()
+    icc_df = pg.intraclass_corr(data=pooled, targets='subject', raters='channel', ratings='r')
+    row = icc_df[icc_df['Type'] == ICC_TYPE].iloc[0]
+    return row['ICC'], row['CI95'], row['pval']
+
+
+def plot_generalization_boxplots(subj_r, model_variants=MODEL_VARIANTS, paradigm_order=PARADIGM_ORDER,
+                                  paradigm_labels=PARADIGM_LABELS, feature_sets=FEATURE_SETS, seed=0):
+    """Paper Figure 1 (§4.2): one panel per model_variant, paradigms on the
+    x-axis ordered easy -> hard, subject-level mean r on the y-axis, boxplots
+    split/colored by feature_set with individual subject points jittered on
+    top. Returns the Figure.
+    """
+    colors = {'acoustic': '#4C72B0', 'acoustic_and_surprisal': '#DD8452'}
+    fig, axes = plt.subplots(1, len(model_variants), figsize=(6 * len(model_variants), 5), sharey=True)
+    if len(model_variants) == 1:
+        axes = [axes]
+    width = 0.35
+    rng = np.random.default_rng(seed)
+    for ax, variant in zip(axes, model_variants):
+        vdf = subj_r[subj_r['model_variant'] == variant]
+        for i, paradigm in enumerate(paradigm_order):
+            for j, fs in enumerate(feature_sets):
+                data = vdf[(vdf['paradigm'] == paradigm) & (vdf['feature_set'] == fs)]['r'].dropna().values
+                if len(data) == 0:
+                    continue
+                pos = i + (j - 0.5) * width
+                bp = ax.boxplot(data, positions=[pos], widths=width * 0.9, patch_artist=True, showfliers=False)
+                for box in bp['boxes']:
+                    box.set_facecolor(colors[fs])
+                    box.set_alpha(0.6)
+                jitter = rng.uniform(-0.05, 0.05, len(data))
+                ax.scatter(np.full(len(data), pos) + jitter, data, s=12, color=colors[fs],
+                           edgecolor='k', linewidth=0.3, zorder=3)
+        ax.set_xticks(range(len(paradigm_order)))
+        ax.set_xticklabels([paradigm_labels[p] for p in paradigm_order])
+        ax.axhline(0, color='gray', lw=0.8, ls='--')
+        ax.set_title(f"model_variant = {variant}")
+        ax.set_xlabel("paradigm (easy → hard)")
+    axes[0].set_ylabel("subject-level mean r")
+    handles = [plt.Rectangle((0, 0), 1, 1, facecolor=colors[fs], alpha=0.6, label=fs) for fs in feature_sets]
+    axes[-1].legend(handles=handles, loc='upper left')
+    plt.tight_layout()
+    return fig
+
+
+def plot_null_and_memorization_gaps(subj_r, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
+    """Paper Figure 2 (§4.3): a slope-graph with three connected points per
+    (model_variant, feature_set) -- null-baseline mean r -> Paradigm 4
+    (across-subject, across-stimulus) mean r -> Paradigm 1 (memorization
+    ceiling) mean r -- so the null-baseline gap and the memorization gap read
+    as two segment lengths on one compact axis. This is the paper's own
+    recommended option (a) over a grouped-bar-of-gaps or reusing Figure 1's
+    boxplot panels (§4.3 "Open design question").
+
+    Each line is computed over only the subjects common to all three stages
+    (an intersection, not null's matched-n=10 unioned with paradigm1's
+    full-n=20), so the two gap segments on one line are directly comparable
+    to each other rather than mixing subject sets partway through.
+
+    Returns (fig, gap_df) -- gap_df has one row per (model_variant,
+    feature_set) with the three stage means, n_subjects used, and the two
+    gap magnitudes, for a companion table/caption.
+    """
+    stages = ['null_baseline', 'paradigm4_across_subject_across_stimulus', 'paradigm1_memorization_ceiling']
+    stage_labels = ['null', 'paradigm4\n(matched)', 'paradigm1\n(ceiling)']
+    fs_linestyle = {'acoustic': '--', 'acoustic_and_surprisal': '-'}
+    variant_colors = plt.cm.tab10(np.linspace(0, 1, max(len(model_variants), 2)))
+
+    fig, ax = plt.subplots(figsize=(7, 6))
+    rows = []
+    for variant, color in zip(model_variants, variant_colors):
+        for fs in feature_sets:
+            series = [subj_series(subj_r, st, variant, fs) for st in stages]
+            if any(s.empty for s in series):
+                continue
+            common = sorted(set.intersection(*(set(s.index) for s in series)))
+            if not common:
+                continue
+            means = [s.loc[common].mean() for s in series]
+            ax.plot(range(3), means, marker='o', color=color, linestyle=fs_linestyle[fs],
+                    label=f'{variant} ({fs})', linewidth=2, markersize=6)
+            rows.append({
+                'model_variant': variant, 'feature_set': fs, 'n_subjects': len(common),
+                'null_r': means[0], 'paradigm4_r': means[1], 'paradigm1_r': means[2],
+                'null_baseline_gap': means[1] - means[0], 'memorization_gap': means[2] - means[1],
+            })
+
+    ax.set_xticks(range(3))
+    ax.set_xticklabels(stage_labels)
+    ax.axhline(0, color='gray', lw=0.8, ls='--', alpha=0.5)
+    ax.set_ylabel('Subject-level mean r (channel-averaged)')
+    ax.set_title('Null-baseline gap and memorization gap, per model / feature set')
+    ax.legend(fontsize=8, loc='upper left', bbox_to_anchor=(1.02, 1))
+    plt.tight_layout()
+
+    gap_df = pd.DataFrame(rows)
+    return fig, gap_df
+
+
+def build_main_results_table(subj_r, di_liberto_df, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
+    """Paper Table 1a / 1b (§4.1): one row per model_variant, columns = the
+    Di Liberto-replication mean r (per-subject LOOCV, from
+    `analyze_results.combine_model_results`'s output over results/baselines
+    -- pass as `di_liberto_df`, with columns including 'model', 'feature_set',
+    'subject', 'r'), the null-baseline mean r, Paradigm 1-4 mean r, Paradigm 4
+    at the null-matched n, and the permutation p-value for Paradigm 4
+    (matched) vs. null.
+
+    Returns {feature_set: DataFrame}, matching the paper's Table 1a
+    (acoustic_and_surprisal) / 1b (acoustic) split. A model_variant with no
+    data for a given column is left as NaN (e.g. conv_linear before its
+    Di Liberto-replication pkls have been rerun into results/baselines, or
+    any variant with no null_baseline run on disk yet) rather than raising,
+    so the table can be built and inspected incrementally as runs land.
+    """
+    tables = {}
+    for fs in feature_sets:
+        rows = []
+        for variant in model_variants:
+            row = {'Model': variant}
+
+            dl_sub = di_liberto_df[(di_liberto_df['model'] == variant) & (di_liberto_df['feature_set'] == fs)]
+            row['Di Liberto replication (mean r)'] = (
+                dl_sub.groupby('subject')['r'].mean().mean() if len(dl_sub) else np.nan)
+
+            null_s = subj_series(subj_r, 'null_baseline', variant, fs)
+            p1_s = subj_series(subj_r, 'paradigm1_memorization_ceiling', variant, fs)
+            p2_s = subj_series(subj_r, 'paradigm2_within_subject_across_stimulus', variant, fs)
+            p3_s = subj_series(subj_r, 'paradigm3_across_subject_within_stimulus', variant, fs)
+            p4_s = subj_series(subj_r, 'paradigm4_across_subject_across_stimulus', variant, fs)
+
+            row['Null baseline (mean r)'] = null_s.mean() if len(null_s) else np.nan
+            row['Paradigm 1 (memorization ceiling)'] = p1_s.mean() if len(p1_s) else np.nan
+            row['Paradigm 2 (within-subj, across-stim)'] = p2_s.mean() if len(p2_s) else np.nan
+            row['Paradigm 3 (across-subj, within-stim)'] = p3_s.mean() if len(p3_s) else np.nan
+            row['Paradigm 4 (full, n=20)'] = p4_s.mean() if len(p4_s) else np.nan
+
+            common = sorted(set(null_s.index) & set(p4_s.index))
+            if common:
+                p4_matched = p4_s.loc[common]
+                row[f'Paradigm 4 (matched, n={len(common)})'] = p4_matched.mean()
+                _, p_val = permutation_test(null_s.loc[common].values, p4_matched.values)
+                row['p (Paradigm 4 vs. null, matched n)'] = p_val
+            else:
+                row['Paradigm 4 (matched, n=?)'] = np.nan
+                row['p (Paradigm 4 vs. null, matched n)'] = np.nan
+
+            rows.append(row)
+        tables[fs] = pd.DataFrame(rows).round(4)
+    return tables
+
+
+def variance_decomposition_table(combined_holdout_df, paradigm_order=PARADIGM_ORDER,
+                                  model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
+    """Paper Appendix "ICC / variance decomposition" (part 1): runs
+    `variance_components` over every (paradigm, model_variant, feature_set)
+    slice of the channel-level `combined_holdout_df` (must already carry a
+    `model_variant` column -- see `build_subj_r`, or map it the same way).
+    Returns a DataFrame with one row per combo; a combo with no data is
+    skipped, and a fit that raises (e.g. a degenerate slice) is skipped with
+    a printed warning rather than aborting the whole table.
+    """
+    if 'model_variant' not in combined_holdout_df.columns:
+        combined_holdout_df = combined_holdout_df.copy()
+        combined_holdout_df['model_variant'] = combined_holdout_df['model_tag'].map(MODEL_TAG_TO_VARIANT)
+
+    rows = []
+    for paradigm in paradigm_order:
+        for variant in model_variants:
+            for fs in feature_sets:
+                subset = combined_holdout_df[
+                    (combined_holdout_df['paradigm'] == paradigm)
+                    & (combined_holdout_df['model_variant'] == variant)
+                    & (combined_holdout_df['feature_set'] == fs)
+                ]
+                if subset.empty:
+                    continue
+                try:
+                    vc = variance_components(subset)
+                except Exception as e:
+                    print(f"[variance_components] skipped {paradigm}/{variant}/{fs}: {e}")
+                    continue
+                rows.append({'paradigm': PARADIGM_LABELS.get(paradigm, paradigm), 'model_variant': variant,
+                             'feature_set': fs, **vc})
+    return pd.DataFrame(rows)
+
+
+def icc_table(combined_holdout_df, paradigm_order=PARADIGM_ORDER, model_variants=MODEL_VARIANTS,
+              feature_sets=FEATURE_SETS):
+    """Paper Appendix "ICC / variance decomposition" (part 2): runs
+    `icc_subject_reliability` over every (paradigm, model_variant,
+    feature_set) slice, same combo-skipping behavior as
+    `variance_decomposition_table`. Requires `pingouin`.
+    """
+    if 'model_variant' not in combined_holdout_df.columns:
+        combined_holdout_df = combined_holdout_df.copy()
+        combined_holdout_df['model_variant'] = combined_holdout_df['model_tag'].map(MODEL_TAG_TO_VARIANT)
+
+    rows = []
+    for paradigm in paradigm_order:
+        for variant in model_variants:
+            for fs in feature_sets:
+                subset = combined_holdout_df[
+                    (combined_holdout_df['paradigm'] == paradigm)
+                    & (combined_holdout_df['model_variant'] == variant)
+                    & (combined_holdout_df['feature_set'] == fs)
+                ]
+                if subset.empty:
+                    continue
+                try:
+                    icc, ci95, pval = icc_subject_reliability(subset)
+                except Exception as e:
+                    print(f"[ICC] skipped {paradigm}/{variant}/{fs}: {e}")
+                    continue
+                rows.append({'paradigm': PARADIGM_LABELS.get(paradigm, paradigm), 'model_variant': variant,
+                             'feature_set': fs, ICC_TYPE: icc, 'CI95': ci95, 'p': pval})
+    return pd.DataFrame(rows).round(3)
+
+
+def musician_breakdown(subj_r, paradigms=('null_baseline', 'paradigm3_across_subject_within_stimulus',
+                                           'paradigm4_across_subject_across_stimulus'),
+                        model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
+    """Paper §5.3 / Appendix "Musician/non-musician table": descriptive
+    mean/std/count of subj_r by (paradigm, model_variant, feature_set,
+    subject_type), plus an independent t-test (musician vs. non-musician)
+    per (paradigm, model_variant, feature_set) cell for `paradigms` (default:
+    the three paradigms balanced by design on subject_type, per §3.5/§5.4 --
+    null_baseline, paradigm3, paradigm4; paradigms 1/2 include every subject
+    in every fold so a musician/non-musician split there isn't the balanced
+    comparison the paper's design guarantees).
+
+    Returns (descriptive_df, ttest_df).
+    """
+    descriptive_df = (
+        subj_r.groupby(['paradigm', 'model_variant', 'feature_set', 'subject_type'], observed=True)['r']
+        .agg(['mean', 'std', 'count'])
+        .round(4)
+    )
+
+    rows = []
+    for paradigm in paradigms:
+        for variant in model_variants:
+            for fs in feature_sets:
+                sub = subj_r[(subj_r['paradigm'] == paradigm) & (subj_r['model_variant'] == variant)
+                              & (subj_r['feature_set'] == fs)]
+                mus = sub[sub['subject_type'] == 'Musician']['r'].values
+                non = sub[sub['subject_type'] == 'Non-musician']['r'].values
+                if len(mus) < 2 or len(non) < 2:
+                    continue
+                t, p = sstats.ttest_ind(mus, non)
+                rows.append({
+                    'paradigm': PARADIGM_LABELS.get(paradigm, paradigm), 'model_variant': variant,
+                    'feature_set': fs, 'n_musician': len(mus), 'n_non_musician': len(non),
+                    'musician_mean': mus.mean(), 'non_musician_mean': non.mean(),
+                    't': t, 'p': p,
+                })
+    ttest_df = pd.DataFrame(rows).round(4)
+    return descriptive_df, ttest_df
+
+
+def paired_variant_comparisons(subj_r, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS,
+                                paradigm_order=PARADIGM_ORDER, out_path=None):
+    """For each subject, within a fixed (paradigm, feature_set), pair every
+    combination of `model_variants` two at a time and compute a paired
+    t-test + sign-flip permutation test + 95% bootstrap CI on the mean diff
+    (variant_b - variant_a), across every paradigm in `paradigm_order` except
+    'null_baseline' (excluded since which variant it covers depends on each
+    architecture's own null-baseline default -- see model_registry.py).
+
+    Returns the long-format per-subject DataFrame (one row per subject per
+    compared pair); also saves it to `out_path` if given (paper
+    §Appendix references `generalization_holdout/results/paired_by_subject.csv`).
+    """
+    subject_type_lookup = subj_r.drop_duplicates('subject').set_index('subject')['subject_type']
+    comparison_paradigms = [p for p in paradigm_order if p != 'null_baseline']
+
+    rows = []
+    for paradigm in comparison_paradigms:
+        for fs in feature_sets:
+            for variant_a, variant_b in itertools.combinations(model_variants, 2):
+                a = subj_series(subj_r, paradigm, variant_a, fs)
+                b = subj_series(subj_r, paradigm, variant_b, fs)
+                common = sorted(set(a.index) & set(b.index))
+                if len(common) < 2:
+                    continue
+                a_vals, b_vals = a.loc[common].values, b.loc[common].values
+
+                _, p_perm = permutation_test(a_vals, b_vals)
+                t_stat, p_ttest = sstats.ttest_rel(b_vals, a_vals)
+                ci_lo, ci_hi = bootstrap_ci_diff(b_vals, a_vals)
+
+                for subj, a_r, b_r in zip(common, a_vals, b_vals):
+                    rows.append({
+                        'paradigm': paradigm, 'feature_set': fs, 'subject': subj,
+                        'subject_type': subject_type_lookup.get(subj),
+                        'variant_a': variant_a, 'variant_b': variant_b,
+                        'variant_a_r': a_r, 'variant_b_r': b_r, 'diff': b_r - a_r,
+                        'ci_lower': ci_lo, 'ci_upper': ci_hi,
+                        'p_ttest': p_ttest, 'p_permutation': p_perm,
+                        'n_subjects': len(common),
+                    })
+
+    paired_df = pd.DataFrame(rows)
+    if out_path is not None:
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        paired_df.to_csv(out_path, index=False)
+    return paired_df
 
 
 if __name__ == '__main__':
