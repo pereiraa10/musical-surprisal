@@ -31,7 +31,23 @@ _TOPOMAP_CANDIDATE_MONTAGES = ('biosemi64', 'standard_1020', 'standard_1005')
 
 
 def permutation_test(a, b, n_permutations=10000, two_tailed=True, seed=42):
-    """Sign-flip permutation test for paired data."""
+    """Sign-flip permutation test for paired data.
+
+    NaN-safe: pairs where either a or b is NaN (e.g. a zero-variance
+    channel's undefined Pearson r) are dropped before testing. Without this,
+    a single NaN makes `observed`/every `perm_mean` NaN, and NaN comparisons
+    are always False -- so the rejection count silently stays 0 and p_val
+    comes out as a spurious 0.0 (looks maximally significant) instead of
+    flagging that the test was undefined. Returns (nan, nan) if fewer than 2
+    valid pairs remain.
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    valid = ~(np.isnan(a) | np.isnan(b))
+    a, b = a[valid], b[valid]
+    if len(a) < 2:
+        return np.nan, np.nan
+
     rng = np.random.default_rng(seed)
     diff = b - a
     observed = diff.mean()
@@ -312,14 +328,17 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     print(f"\nLoaded {n_subjects} subjects, {r_acoustic_all.shape[1]} channels each")
 
     # ── 2. Per-subject mean r (averaged across channels) ─────────────────────────
-    r_acoustic_per_sub = r_acoustic_all.mean(axis=1)  # (n_subjects,)
-    r_full_per_sub     = r_full_all.mean(axis=1)
+    # nanmean guards the zero-variance-channel case where pearsonr returns NaN
+    # (see results.py) -- a plain .mean() would let one bad channel NaN out
+    # the whole subject.
+    r_acoustic_per_sub = np.nanmean(r_acoustic_all, axis=1)  # (n_subjects,)
+    r_full_per_sub     = np.nanmean(r_full_all, axis=1)
     r_diff_per_sub     = r_full_per_sub - r_acoustic_per_sub
 
     # ── 3. Group-level statistics — two-tailed sign-flip permutation test ─────────
     mean_diff, p_val = permutation_test(r_acoustic_per_sub, r_full_per_sub,
                                         n_permutations=10000, two_tailed=True)
-    sem_diff = r_diff_per_sub.std() / np.sqrt(n_subjects)
+    sem_diff = np.nanstd(r_diff_per_sub) / np.sqrt(n_subjects)
 
     # Per-channel permutation test across subjects + FDR correction
     n_channels    = r_acoustic_all.shape[1]
@@ -365,9 +384,9 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
 
     # Mean ± SEM
     for i, d in enumerate(data, start=1):
-        mean_val = d.mean()
+        mean_val = np.nanmean(d)
 
-        ax.errorbar(i, mean_val, yerr=d.std() / np.sqrt(len(d)),
+        ax.errorbar(i, mean_val, yerr=np.nanstd(d) / np.sqrt(len(d)),
                     fmt='o', color='black', markersize=7, capsize=5, linewidth=2, zorder=5)
         ax.text(i + 0.08, mean_val, f'Mean: {mean_val:.4f}',
                 color='black', fontsize=10, fontweight='bold', va='center', ha='left', zorder=6)
@@ -408,7 +427,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     plt.show()
 
     # ── 6. Figure 3 – Per-channel group Δr with FDR-corrected significance ───────
-    r_diff_per_channel = (r_full_all - r_acoustic_all).mean(axis=0)  # (n_channels,)
+    r_diff_per_channel = np.nanmean(r_full_all - r_acoustic_all, axis=0)  # (n_channels,)
     channel_names      = data_full['meta']['channel_names']
 
     fig, axes = plt.subplots(2, 1, figsize=(16, 7), sharex=True)
@@ -417,8 +436,8 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     colors_ch = ['seagreen' if d > 0 else 'crimson' for d in r_diff_per_channel]
     axes[0].bar(range(n_channels), r_diff_per_channel, color=colors_ch, alpha=0.8, edgecolor='white')
     axes[0].axhline(0, color='gray', linewidth=0.8)
-    axes[0].axhline(r_diff_per_channel.mean(), color='black', linestyle='--', linewidth=1.2,
-                    label=f'Mean = {r_diff_per_channel.mean():.4f}')
+    axes[0].axhline(np.nanmean(r_diff_per_channel), color='black', linestyle='--', linewidth=1.2,
+                    label=f'Mean = {np.nanmean(r_diff_per_channel):.4f}')
     axes[0].set_ylabel('Mean Δr across subjects')
     axes[0].set_title(f'{format_model_name(model)} Per-Channel Group Δr (full − acoustic)')
     axes[0].legend()
@@ -601,7 +620,7 @@ def verify_combine_model_results(combined_df, n_check=10, atol=0.05, seed=42):
     for fp in sample:
         data = eelbrain.load.unpickle(fp)
         r_per_channel = np.asarray(data['r_per_channel'])
-        pickle_mean_r = float(r_per_channel.mean())
+        pickle_mean_r = float(np.nanmean(r_per_channel))
 
         sub_df = combined_df[combined_df['file_path'] == fp]
         per_channel_mean = sub_df.groupby('channel_idx')['r'].mean().sort_index()
@@ -618,8 +637,8 @@ def verify_combine_model_results(combined_df, n_check=10, atol=0.05, seed=42):
             'file_path': fp,
             'n_channels': len(r_per_channel),
             'n_trials': sub_df['trial'].nunique(),
-            'max_channel_abs_diff': channel_abs_diff.max(),
-            'mean_channel_abs_diff': channel_abs_diff.mean(),
+            'max_channel_abs_diff': np.nanmax(channel_abs_diff),
+            'mean_channel_abs_diff': np.nanmean(channel_abs_diff),
             'pickle_mean_r': pickle_mean_r,
             'combined_mean_r': combined_mean_r,
             'mean_r_abs_diff': abs(combined_mean_r - pickle_mean_r),
@@ -794,8 +813,8 @@ def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',
             continue
 
         stacked = np.concatenate(all_r, axis=0)  # (total_trials_across_subjects, n_channels)
-        mean_r = stacked.mean(axis=0)
-        sem_r = stacked.std(axis=0) / np.sqrt(stacked.shape[0])
+        mean_r = np.nanmean(stacked, axis=0)
+        sem_r = np.nanstd(stacked, axis=0) / np.sqrt(stacked.shape[0])
 
         if sort_by_r:
             order = np.argsort(mean_r)[::-1]

@@ -95,7 +95,23 @@ def discover_results(save_dir, models=None):
 
 
 def permutation_test(a, b, n_permutations=10000, two_tailed=True, seed=42):
-    """Sign-flip permutation test for paired data."""
+    """Sign-flip permutation test for paired data.
+
+    NaN-safe: pairs where either a or b is NaN (e.g. a zero-variance
+    channel's undefined Pearson r) are dropped before testing. Without this,
+    a single NaN makes `observed`/every `perm_mean` NaN, and NaN comparisons
+    are always False -- so the rejection count silently stays 0 and p_val
+    comes out as a spurious 0.0 (looks maximally significant) instead of
+    flagging that the test was undefined. Returns (nan, nan) if fewer than 2
+    valid pairs remain.
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    valid = ~(np.isnan(a) | np.isnan(b))
+    a, b = a[valid], b[valid]
+    if len(a) < 2:
+        return np.nan, np.nan
+
     rng = np.random.default_rng(seed)
     diff = b - a
     observed = diff.mean()
