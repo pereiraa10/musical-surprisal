@@ -329,7 +329,7 @@ def plot_alignment(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, sfreq=DEFA
 
 
 def plot_alignment_rescaled(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, sfreq=DEFAULT_SFREQ,
-                             raw_units=True, n_seconds=10):
+                             raw_units=True, n_seconds=0.7):
     """Predicted-vs-actual EEG alignment plot, like `plot_alignment`, but with
     the predicted trace rescaled to match the actual trace's amplitude
     (std-matching gain applied to Y_pred only) before plotting.
@@ -378,16 +378,16 @@ def plot_alignment_rescaled(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, s
     pred_rescaled = pred_plot * gain
 
     fig, ax = plt.subplots(figsize=(14, 4))
-    fig.suptitle(
-        f'Predicted vs Actual EEG (predicted trace rescaled ×{gain:.1f} for visibility)\n'
-        f'{subject}, channel {ch}  ·  {model_tag}  ·  {feature_set}  ·  r = {r_vals[ch]:.3f}',
-        fontsize=12, fontweight='bold')
+    # fig.suptitle(
+    #     f'Predicted vs Actual EEG (predicted trace rescaled ×{gain:.1f} for visibility)\n'
+    #     f'{subject}, channel {ch}  ·  {model_tag}  ·  {feature_set}  ·  r = {r_vals[ch]:.3f}',
+    #     fontsize=12, fontweight='bold')
     ax.plot(t_plot, true_plot, color='black', lw=0.8, label='Actual EEG')
     ax.plot(t_plot, pred_rescaled, color='seagreen', lw=1.0, alpha=0.85,
-            label=f'Predicted EEG ×{gain:.1f}  (r = {r_vals[ch]:.3f}, computed on unscaled Y_pred)')
+            label=f'Predicted EEG ×{gain:.1f}')
     ax.set_ylabel(unit_label)
     ax.set_xlabel('Time (s)')
-    ax.legend(fontsize=9)
+    ax.legend(fontsize=13)
     ax.grid(True, alpha=0.3)
 
     plt.tight_layout()
@@ -395,6 +395,11 @@ def plot_alignment_rescaled(result, save_dir, channel_idx=DEFAULT_CHANNEL_IDX, s
     fname = save_dir / f"{subject}_{feature_set}_{model_tag}_alignment_ch{ch}{suffix}_rescaled.png"
     plt.savefig(fname, dpi=150, bbox_inches='tight')
     plt.close(fig)
+    
+    print(
+        f'Predicted vs Actual EEG (predicted trace rescaled ×{gain:.1f} for visibility)\n'
+        f'{subject}, channel {ch}  ·  {model_tag}  ·  {feature_set}  ·  r = {r_vals[ch]:.3f}'
+        )
     return fname
 
 
