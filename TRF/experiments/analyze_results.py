@@ -15,13 +15,14 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
+from matplotlib.ticker import FormatStrFormatter
 from statsmodels.stats.multitest import fdrcorrection
 from IPython.display import display
 
 import eelbrain
 import mne
 
-from model_names import format_model_name, FEATURE_SET_LABELS
+from model_names import format_model_name, FEATURE_SET_LABELS, is_linear_model
 
 # Candidate montages to resolve scalp positions from channel *names* alone
 # (the pickle schema doesn't save real electrode positions) -- mirrors
@@ -65,6 +66,75 @@ def permutation_test(a, b, n_permutations=10000, two_tailed=True, seed=42):
     return observed, p_val
 
 
+def compute_linearity_pvalues(model_subject_r, nonlinear_tags, linear_tags, n_permutations=10000):
+    """Paired permutation-test p-value matrix (acoustic-only r) for every
+    non-linear model vs. every linear model -- i.e. does adding
+    non-linearity change performance, as opposed to `permutation_test`'s
+    other use here (acoustic vs. full, same model).
+
+    `model_subject_r` is {model_tag: {subject: r}}; each cell pairs on
+    subjects present for both of that cell's two models. FDR correction
+    (Benjamini-Hochberg) is applied jointly across every cell so the full
+    len(nonlinear_tags) x len(linear_tags) family controls its false
+    discovery rate as one unit, not per-row/per-column.
+
+    Returns a DataFrame indexed by non-linear model_tag with a 2-level
+    column MultiIndex (linear model_tag, ['p_fdr', 'mean_diff']) --
+    mean_diff is nonlinear-mean minus linear-mean, so positive means the
+    non-linear model scored higher. Returns None if no cell had >=2 paired
+    subjects (e.g. no subject overlap anywhere).
+    """
+    raw_p = {}
+    mean_diff = {}
+    for nl in nonlinear_tags:
+        for lin in linear_tags:
+            subs = sorted(set(model_subject_r[nl]) & set(model_subject_r[lin]))
+            if len(subs) < 2:
+                continue
+            a = np.array([model_subject_r[lin][s] for s in subs])
+            b = np.array([model_subject_r[nl][s] for s in subs])
+            d, p = permutation_test(a, b, n_permutations=n_permutations)
+            raw_p[(nl, lin)] = p
+            mean_diff[(nl, lin)] = d
+
+    if not raw_p:
+        return None
+
+    keys = list(raw_p.keys())
+    _, p_fdr = fdrcorrection(np.array([raw_p[k] for k in keys]))
+
+    result = pd.DataFrame(index=nonlinear_tags,
+                           columns=pd.MultiIndex.from_product([linear_tags, ['p_fdr', 'mean_diff']]))
+    for (nl, lin), p_corrected in zip(keys, p_fdr):
+        result.loc[nl, (lin, 'p_fdr')] = p_corrected
+        result.loc[nl, (lin, 'mean_diff')] = mean_diff[(nl, lin)]
+    return result
+
+
+def format_linearity_pvalue_table(linearity_pvals):
+    """`compute_linearity_pvalues`'s raw MultiIndex frame (keyed by
+    model_tag), reshaped into a display-ready non-linear x linear grid of
+    'p=... sig (Δr=...)' strings with formal model names substituted for
+    model_tags -- for `display()` only, matching format_model_table's
+    display-vs-analysis split."""
+    linear_tags = list(linearity_pvals.columns.get_level_values(0).unique())
+    out = pd.DataFrame(index=[format_model_name(t) for t in linearity_pvals.index],
+                        columns=[format_model_name(t) for t in linear_tags])
+    for nl in linearity_pvals.index:
+        for lin in linear_tags:
+            p = linearity_pvals.loc[nl, (lin, 'p_fdr')]
+            d = linearity_pvals.loc[nl, (lin, 'mean_diff')]
+            sig = _sig_label(p)
+            out.loc[format_model_name(nl), format_model_name(lin)] = f'p={p:.3f} {sig} (Δr={d:+.4f})'
+    out.index.name = 'Non-linear model'
+    out.columns.name = 'vs. Linear model'
+    return out
+
+
+def _sig_label(p_val):
+    return '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else 'ns'
+
+
 def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines'):
     """
     Create a single figure showing side-by-side violins of mean CV correlation
@@ -94,6 +164,7 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
 
     stats_rows = []
     model_subject_r_full = {}  # model_name -> {sub: mean r across channels, full condition}
+    model_subject_r_acoustic = {}  # model_name -> {sub: mean r across channels, acoustic condition}
     plotted_models = []  # models that actually had >=1 subject's data on disk
     skipped_models = []  # models with zero matching pkl files (e.g. not yet rerun)
     no_trial_r_models = []  # models found on disk but with no per_trial_r to average (e.g. boosting)
@@ -139,6 +210,7 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
         r_acoustic_per_sub = np.array(r_acoustic_per_sub)
         r_full_per_sub = np.array(r_full_per_sub)
         model_subject_r_full[model_name] = dict(zip(subs_used, r_full_per_sub))
+        model_subject_r_acoustic[model_name] = dict(zip(subs_used, r_acoustic_per_sub))
 
         i = len(plotted_models)
         plotted_models.append(model_name)
@@ -181,9 +253,11 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
         try:
             mean_diff, p_val = permutation_test(r_acoustic_per_sub, r_full_per_sub,
                                                 n_permutations=10000, two_tailed=True)
-            sig_label = '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else 'ns'
+            sig_label = _sig_label(p_val)
             y_bracket = max(r_acoustic_per_sub.max(), r_full_per_sub.max()) + 0.005
-            stats_rows.append({'model': format_model_name(model_name),'acoustic_mean_r': acoustic_mean, 'full_mean_r': full_mean, 'p_val': p_val, 'mean_diff': mean_diff})
+            stats_rows.append({'model': format_model_name(model_name), 'model_tag': model_name,
+                                'acoustic_mean_r': acoustic_mean, 'full_mean_r': full_mean,
+                                'p_val': p_val, 'mean_diff': mean_diff})
             ax.plot([pos[0], pos[0], pos[1], pos[1]],
                     [y_bracket - 0.003, y_bracket, y_bracket, y_bracket - 0.003],
                     color='black', linewidth=1.0)
@@ -246,44 +320,115 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
         plt.tight_layout()
         plt.show()
 
-    # ── Figure 3 – Dumbbell plot: acoustic -> full mean r, ranked by acoustic
-    # performance (highest at top). X-axis is deliberately zoomed to
-    # [0.035, 0.060] (rather than starting at 0) so the acoustic->full shift,
-    # which is tiny relative to the full 0-0.15 range used above, is actually
-    # legible. Significance asterisks only (no numeric p/mean_diff -- those
-    # are in stats_df, printed above) from the same permutation_test used for
-    # the brackets in Figure 1.
+    # ── Figure 3 – Dumbbell plot: acoustic -> full mean r, split into
+    # non-linear vs. linear model families (MODEL_CATEGORY / is_linear_model
+    # in model_names.py) with a horizontal divider marking the boundary, and
+    # ranked within each family by acoustic-only performance (highest at
+    # top) -- this is the paper's non-linearity comparison, so ordering and
+    # grouping both key off the acoustic feature set rather than the full
+    # one. X-axis is deliberately zoomed to [0.04, 0.060] (rather than
+    # starting at 0) so the acoustic->full shift, which is tiny relative to
+    # the full 0-0.15 range used above, is actually legible.
+    #
+    # Two significance layers, answering two different questions:
+    #  - the on-dumbbell asterisk (same as before): acoustic vs. full for
+    #    THAT model (does surprisal help this model?), from the same
+    #    permutation_test used for the Figure 1 brackets.
+    #  - the right-margin "vs linear k/3" annotation on each non-linear
+    #    model: how many of the 3 linear models it beats significantly on
+    #    acoustic-only r (does non-linearity itself help?), from
+    #    compute_linearity_pvalues -- a paired permutation test per
+    #    non-linear/linear pair, FDR-corrected across all 4x3=12 pairs at
+    #    once. Full per-pair p-values/effect sizes are in the table printed
+    #    below the figure, not just this pass/fail summary.
     if len(stats_df):
-        dumbbell_df = stats_df.sort_values('acoustic_mean_r', ascending=False).reset_index(drop=True)
+        stats_df = stats_df.assign(is_linear=stats_df['model_tag'].map(is_linear_model))
+        linear_df = stats_df[stats_df['is_linear']].sort_values('acoustic_mean_r', ascending=False)
+        nonlinear_df = stats_df[~stats_df['is_linear']].sort_values('acoustic_mean_r', ascending=False)
+        dumbbell_df = pd.concat([nonlinear_df, linear_df]).reset_index(drop=True)
+
         n = len(dumbbell_df)
-        y = np.arange(n)[::-1]  # rank 0 (highest acoustic_mean_r) gets the largest y -> plotted at the top
+        n_nonlinear = len(nonlinear_df)
+        gap = 0.5  # EXTRA vertical space (on top of the normal 1-unit row
+                   # spacing) separating the two family blocks
+        # dumbbell_df is already ordered top-to-bottom (non-linear block,
+        # best->worst, then linear block, best->worst); walk that order
+        # accumulating a top-down offset with one enlarged step at the
+        # block boundary, then flip so rank 0 gets the largest y (top).
+        row_offset = np.zeros(n)
+        for rank in range(1, n):
+            row_offset[rank] = row_offset[rank - 1] + (1.0 + gap if rank == n_nonlinear else 1.0)
+        y = row_offset.max() - row_offset
+        divider_y = (y[n_nonlinear - 1] + y[n_nonlinear]) / 2 if 0 < n_nonlinear < n else None
 
-        fig3, ax3 = plt.subplots(figsize=(9, max(4, 0.6 * n + 1)))
+        linearity_pvals = compute_linearity_pvalues(
+            model_subject_r_acoustic, nonlinear_df['model_tag'].tolist(), linear_df['model_tag'].tolist())
+        beats_count = {}
+        if linearity_pvals is not None:
+            for nl_tag in nonlinear_df['model_tag']:
+                row = linearity_pvals.loc[nl_tag]
+                beats_count[nl_tag] = sum(
+                    (row[(lin_tag, 'p_fdr')] < 0.05) and (row[(lin_tag, 'mean_diff')] > 0)
+                    for lin_tag in linear_df['model_tag'])
 
+        fig3, ax3 = plt.subplots(figsize=(9, max(4, 0.6 * (n + gap) + 1)))
+
+        # faint background bands so the two families read as distinct
+        # groups even before the divider/labels register
+        if divider_y is not None:
+            ax3.axhspan(divider_y, y.max() + 0.6, color=colors[1], alpha=0.06, zorder=0)
+            ax3.axhspan(y.min() - 0.6, divider_y, color=colors[0], alpha=0.06, zorder=0)
+
+        n_lin = len(linear_df)
         for yi, row in zip(y, dumbbell_df.itertuples()):
             ax3.plot([row.acoustic_mean_r, row.full_mean_r], [yi, yi],
                      color='gray', linewidth=4, alpha=0.5, zorder=1, solid_capstyle='round')
-            sig_label = ('***' if row.p_val < 0.001 else '**' if row.p_val < 0.01
-                         else '*' if row.p_val < 0.05 else 'ns')
+            sig_label = _sig_label(row.p_val)
             x_mid = (row.acoustic_mean_r + row.full_mean_r) / 2
             ax3.text(x_mid, yi + 0.22, sig_label, ha='center', va='bottom',
                      fontsize=10, fontweight='bold')
+
+            if row.model_tag in beats_count:
+                k = beats_count[row.model_tag]
+                ax3.text(1.02, yi, f'{k}/{n_lin}' + (' *' if k == n_lin else ''),
+                         transform=ax3.get_yaxis_transform(), ha='left', va='center',
+                         fontsize=8.5, color='dimgray', clip_on=False)
 
         ax3.scatter(dumbbell_df['acoustic_mean_r'], y, color=colors[0], s=80,
                     edgecolors='white', linewidths=0.7, zorder=3, label='Acoustic (envelope + onsets)')
         ax3.scatter(dumbbell_df['full_mean_r'], y, color=colors[1], s=80,
                     edgecolors='white', linewidths=0.7, zorder=3, label='Full (+ surprisal + entropy)')
 
+        legend_handles = [
+            Patch(facecolor=colors[0], edgecolor='none', label='Acoustic (envelope + onsets)'),
+            Patch(facecolor=colors[1], edgecolor='none', label='Full (+ surprisal + entropy)'),
+        ]
+        if divider_y is not None:
+            ax3.axhline(divider_y, color='black', linewidth=1.2, alpha=0.7, zorder=2)
+            # legend_handles += [
+            #     Patch(facecolor=colors[1], edgecolor='none', alpha=0.15, label='Non-linear models'),
+            #     Patch(facecolor=colors[0], edgecolor='none', alpha=0.15, label='Linear models'),
+            # ]
+
         ax3.set_yticks(y)
-        ax3.set_yticklabels(dumbbell_df['model'], fontsize=10)
-        ax3.set_ylim(-0.7, n - 0.3)
+        ax3.set_yticklabels(dumbbell_df['model'], fontsize=10, rotation=45, ha='right',
+                             rotation_mode='anchor')
+        ax3.set_ylim(y.min() - 0.7, y.max() + 0.6)
         ax3.set_xlim(0.04, 0.060)
+        ax3.xaxis.set_major_formatter(FormatStrFormatter('%.3f'))
         ax3.set_xlabel('Mean CV Correlation (r)', fontsize=12)
-        ax3.set_title('Acoustic → Full Model Comparison', fontsize=13)
+        # ax3.set_title('Acoustic → Full Model Comparison, Split by Linearity', fontsize=13)
         ax3.grid(axis='x', linestyle='--', alpha=0.3, zorder=0)
-        ax3.legend(loc='lower right', fontsize=9)
+        ax3.legend(handles=legend_handles, loc='lower right', fontsize=10)
         plt.tight_layout()
+        fig3.subplots_adjust(right=0.78)  # room for the "vs linear k/3" margin annotations
         plt.show()
+
+        if linearity_pvals is not None:
+            print("\nNon-linear vs. linear significance (acoustic feature set only; paired "
+                  "permutation test per pair, FDR-corrected across all "
+                  f"{len(nonlinear_df)}x{len(linear_df)} comparisons):")
+            display(format_linearity_pvalue_table(linearity_pvals))
 
     return stats_df
 
@@ -591,6 +736,96 @@ def combine_model_results(models=None, n_subjects=20, pickle_folder='baselines')
         df.to_pickle(out_path)
     except Exception:
         pass
+
+    return df
+
+
+def combine_model_results_r_per_channel(models=None, n_subjects=20, pickle_folder='baselines'):
+    """Aggregate pickle results into a long-format DataFrame keyed off each
+    pickle's whole-session-concatenated `r_per_channel` (see results.py)
+    instead of `per_trial_r` -- one row per subject / model / feature_set /
+    channel, no trial dimension.
+
+    This is the Di Liberto-style statistic proper (concatenate every trial's
+    held-out Y_true/Y_pred, then one Pearson r per channel), matching what
+    TRF_*.py/results.build_result actually reports and what
+    generalization_holdout.analyze_holdout_results.combine_holdout_results
+    already uses for the holdout pickles. `combine_model_results` (per_trial_r,
+    averaged) is a *different*, only approximately-equal statistic -- see its
+    docstring and `verify_combine_model_results` -- so don't mix the two as
+    if they were interchangeable inputs to the same table column; use this
+    one wherever a "Di Liberto replication" figure needs to be computed on
+    the same basis as the rest of that table (e.g.
+    generalization_holdout.analyze_holdout_results.build_main_results_table's
+    `di_liberto_df` argument).
+
+    Parameters / Returns mirror `combine_model_results`, except columns are
+    ['subject', 'subject_idx', 'model', 'feature_set', 'channel',
+    'channel_idx', 'r', 'file_path'] (no 'trial'). Pickles missing
+    r_per_channel are skipped with a warning (shouldn't happen --
+    build_result always sets it).
+    """
+    results_dir = Path("results") / pickle_folder
+    if not results_dir.exists():
+        raise FileNotFoundError(f"{results_dir} does not exist")
+
+    pattern = re.compile(r'^(Sub\d+)__(.+?)__(.+?)\.pkl$')
+    frames = []
+
+    for pkl_path in sorted(results_dir.rglob("*.pkl")):
+        name = pkl_path.name
+        m = pattern.match(name)
+        if not m:
+            # skip files not matching expected pattern
+            continue
+        subject_str, model_name, feature_set = m.groups()
+        try:
+            subj_idx = int(re.search(r'\d+', subject_str).group())
+        except Exception:
+            subj_idx = None
+
+        if models is not None and model_name not in models:
+            continue
+        if n_subjects is not None and subj_idx is not None and subj_idx > n_subjects:
+            continue
+
+        try:
+            data = eelbrain.load.unpickle(str(pkl_path))
+        except Exception:
+            # skip unreadable files
+            continue
+
+        r_per_channel = data.get('r_per_channel', None)
+        if r_per_channel is None:
+            print(f"  [warn] {name}: no r_per_channel -- skipping")
+            continue
+        r_per_channel = np.asarray(r_per_channel)
+
+        meta = data.get('meta', None) or {}
+        channel_names = meta.get('channel_names')
+        n_channels = len(r_per_channel)
+        if channel_names is None or len(channel_names) != n_channels:
+            channel_names = list(range(n_channels))
+        channel_names = np.asarray(channel_names)
+
+        file_df = pd.DataFrame({
+            'subject': subject_str,
+            'subject_idx': subj_idx,
+            'model': model_name,
+            'feature_set': feature_set,
+            'channel': channel_names,
+            'channel_idx': np.arange(n_channels),
+            'r': r_per_channel,
+            'file_path': str(pkl_path),
+        })
+        frames.append(file_df)
+
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=[
+        'subject', 'subject_idx', 'model', 'feature_set',
+        'channel', 'channel_idx', 'r', 'file_path'])
+
+    if 'subject_idx' in df.columns:
+        df['subject_idx'] = pd.to_numeric(df['subject_idx'], errors='coerce').astype('Int64')
 
     return df
 
