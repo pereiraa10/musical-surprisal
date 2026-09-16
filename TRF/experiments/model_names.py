@@ -17,19 +17,19 @@ import pandas as pd
 MODEL_DISPLAY_NAMES = {
     'boosting': 'Boosting',
     'sklearn_ridge': 'Ridge (scikit-learn)',
-    'mne_ridge': 'Ridge Regression',
-    'conv_linear': 'Conv (Linear)',
-    'conv_nonlinear': 'Conv (Non-Linear)',
+    'mne_ridge': 'Ridge',
+    'conv_linear': 'Linear CNN',
+    'conv_nonlinear': 'TRF-CNN',
     'conv_separable': 'Conv (Separable)',
-    'conv_simple': 'Conv (Unrestricted)',
-    'transformer_attn': 'Transformer',
-    'transformer_simple': 'Trans (Unrestricted)',
+    'conv_simple': 'Dilated-CNN',
+    'transformer_attn': 'TRF-Trans',
+    'transformer_simple': 'Global Trans',
 }
 
 
 FEATURE_SET_LABELS = {
-    'acoustic': 'Acoustic (envelope + onsets)',
-    'acoustic_and_surprisal': 'Full (+ surprisal + entropy)',
+    'acoustic': 'A',
+    'acoustic_and_surprisal': 'A+S',
 }
 
 
@@ -39,11 +39,11 @@ FEATURE_SET_LABELS = {
 # more descriptive titles the paper should use; the keys must keep matching
 # PARADIGM_ORDER's identifiers.
 PARADIGM_DISPLAY_NAMES = {
-    'null_baseline': 'Null Baseline',
-    'paradigm1_memorization_ceiling': 'Memorization Ceiling',
+    'null_baseline': 'Null baseline',
+    'paradigm1_memorization_ceiling': 'Memorization',
     'paradigm2_within_subject_across_stimulus': 'Hold-out Songs',
     'paradigm3_across_subject_within_stimulus': 'Hold-out Subjects',
-    'paradigm4_across_subject_across_stimulus': 'Hold-out Song & Subject',
+    'paradigm4_across_subject_across_stimulus': 'Hold-out Songs & Subjects',
 }
 
 
