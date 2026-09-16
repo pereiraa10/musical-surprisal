@@ -594,6 +594,16 @@ def plot_ordered_generalization_line_plot(subj_r, model_variants=MODEL_VARIANTS,
     still overlap, decrease it if the label reads as detached from its
     point.
 
+    Y-axis label is plain "Mean r" -- deliberately matching
+    analyze_results.plot_model_comparison's axis label, since both are the
+    same statistic (per-channel r on concatenated held-out predictions,
+    averaged over channels/subjects) and so ARE numerically comparable. What
+    differs between the two figures is the split the r is computed over:
+    plot_model_comparison uses leave-one-trial-out cross-validation within a
+    subject's own session, while this figure uses generalization to
+    held-out subjects/stimuli (paradigms 1-4) -- that distinction belongs in
+    the caption/text, not the axis label.
+
     Returns the Figure (does not call plt.show()).
     """
     if isinstance(p4_significance, pd.DataFrame):
@@ -670,7 +680,7 @@ def plot_ordered_generalization_line_plot(subj_r, model_variants=MODEL_VARIANTS,
         ax.axhline(0, color='gray', lw=0.8, ls='--')
         # ax.set_title(format_feature_set_name(fs))
         # ax.set_xlabel("paradigm (easy → hard)")
-    axes[0].set_ylabel("subject-level mean r", fontsize=14)
+    axes[0].set_ylabel("Mean r", fontsize=14)
 
     # One legend for the whole figure, in the bottom-right whitespace of the
     # last panel, instead of direct-labeling each line at the right edge --
