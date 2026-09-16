@@ -24,6 +24,14 @@ import mne
 
 from model_names import format_model_name, FEATURE_SET_LABELS, is_linear_model
 
+# Use Arial where installed; fall back to metric-compatible substitutes
+# (Helvetica/Liberation Sans/Arimo) so plots stay visually close to Arial
+# on systems where it isn't available (e.g. Linux without MS core fonts).
+plt.rcParams['font.family'] = 'sans-serif'
+plt.rcParams['font.sans-serif'] = [
+    'Arial', 'Helvetica', 'Liberation Sans', 'Arimo', 'DejaVu Sans',
+]
+
 # Candidate montages to resolve scalp positions from channel *names* alone
 # (the pickle schema doesn't save real electrode positions) -- mirrors
 # results.py's _CANDIDATE_MONTAGES / _build_sensor fallback list, kept
@@ -132,7 +140,7 @@ def format_linearity_pvalue_table(linearity_pvals):
 
 
 def _sig_label(p_val):
-    return '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else 'ns'
+    return '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else ''
 
 
 def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines'):
@@ -142,12 +150,25 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
     each subject's mean full-model r, one colored bar per model. Prints a
     p-value / mean-diff table below the plots.
 
-    Per-subject r is built from per_trial_r (mean over channels -> per-trial
-    vector, then mean over trials -> subject scalar), matching
-    build_main_results_table's Di Liberto-replication column exactly, rather
-    than r_per_channel's whole-session-concatenated statistic. Models whose
-    pickles only carry r_per_channel (eelbrain.boosting) are skipped per
-    missing subject, or entirely if no subject has per_trial_r.
+    Per-subject r is built from r_per_channel (mean over channels -> one
+    scalar per subject), the whole-session-concatenated Pearson r that
+    TRF_*.py/results.build_result reports and that
+    combine_model_results_r_per_channel/build_main_results_table's Di
+    Liberto-replication column also use -- so this figure's numbers are on
+    the same basis as Table 1a/1b, not combine_model_results'/
+    plot_channel_performance's per_trial_r-averaged statistic (see those
+    functions' docstrings for why they still use per_trial_r).
+
+    Axis label is plain "Mean r" (not "Mean CV Correlation") to match
+    generalization_holdout.analyze_holdout_results.
+    plot_ordered_generalization_line_plot's y-axis -- both are now the same
+    statistic (per-channel r on concatenated held-out predictions, averaged
+    over channels/subjects), so the numbers ARE comparable across the two
+    figures. What differs is the held-out split each r is computed over:
+    this figure evaluates leave-one-trial-out cross-validation within a
+    subject's own recording session, while the holdout figure evaluates
+    generalization to entirely held-out subjects/stimuli (paradigms 1-4).
+    That distinction belongs in the caption/text, not the axis label.
     """
     if models is None:
         models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'conv_simple', 'transformer_attn', 'transformer_simple' ]
@@ -167,13 +188,11 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
     model_subject_r_acoustic = {}  # model_name -> {sub: mean r across channels, acoustic condition}
     plotted_models = []  # models that actually had >=1 subject's data on disk
     skipped_models = []  # models with zero matching pkl files (e.g. not yet rerun)
-    no_trial_r_models = []  # models found on disk but with no per_trial_r to average (e.g. boosting)
 
     for model_name in models:
         r_acoustic_per_sub = []
         r_full_per_sub = []
         subs_used = []
-        subs_missing_trial_r = []
 
         for sub in range(1, n_subjects + 1):
             try:
@@ -183,25 +202,16 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
                 # skip missing subjects for this model
                 continue
 
-            a_pt, f_pt = a['per_trial_r'], f['per_trial_r']
-            if a_pt is None or f_pt is None:
-                # whole-session-only result (e.g. eelbrain.boosting) -- no
-                # trial-level r to average, unlike everything else here
-                subs_missing_trial_r.append(sub)
-                continue
-
-            # match build_main_results_table's Di Liberto-replication
-            # methodology exactly: mean over channels -> per-trial vector,
-            # then mean over trials -> one scalar per subject. nanmean
-            # guards the rare zero-variance-channel trial where pearsonr
-            # returns NaN, the same case pandas' .mean() silently skips
-            # there.
-            r_acoustic_per_sub.append(np.nanmean(a_pt, axis=1).mean())
-            r_full_per_sub.append(np.nanmean(f_pt, axis=1).mean())
+            # whole-session-concatenated r, mean over channels -> one scalar
+            # per subject. nanmean guards the rare zero-variance channel
+            # where pearsonr returns NaN. Every valid pickle has
+            # r_per_channel (build_result guarantees it, including for
+            # eelbrain.boosting), so unlike the old per_trial_r-based version
+            # of this loop, no model/subject needs to be skipped here.
+            a_r, f_r = np.asarray(a['r_per_channel']), np.asarray(f['r_per_channel'])
+            r_acoustic_per_sub.append(np.nanmean(a_r))
+            r_full_per_sub.append(np.nanmean(f_r))
             subs_used.append(sub)
-
-        if subs_missing_trial_r:
-            no_trial_r_models.append((model_name, len(subs_missing_trial_r)))
 
         if len(r_acoustic_per_sub) == 0:
             skipped_models.append(model_name)
@@ -269,15 +279,12 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
     if skipped_models:
         print(f"[warn] no pickles found under results/{pickle_folder}/ for: {skipped_models} "
               f"-- excluded from the plot below")
-    if no_trial_r_models:
-        print(f"[warn] whole-session-only results (no per_trial_r) skipped for some subjects: "
-              f"{no_trial_r_models} -- these subjects excluded from that model's mean r")
 
     ax.set_xticks(centers)
     ax.set_xticklabels([format_model_name(m) for m in plotted_models], fontsize=9)
     ax.set_xlim(-0.5, spacing * len(plotted_models) - 0.5)
     ax.set_ylim(-0.01, 0.15)
-    ax.set_ylabel('Mean CV Correlation (r)', fontsize=12)
+    ax.set_ylabel('Mean r', fontsize=12)
     ax.set_title(f'Comparison Across Models', fontsize=13)
     ax.axhline(0, color='gray', linewidth=0.8, linestyle='--', alpha=0.5)
 
@@ -313,7 +320,7 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
 
         ax2.set_xticks(x)
         ax2.set_xticklabels([f'Sub{sub:02d}' for sub in all_subs], rotation=45, ha='right', fontsize=9)
-        ax2.set_ylabel('Mean r across channels (full model)', fontsize=12)
+        ax2.set_ylabel('Mean r', fontsize=12)
         ax2.set_title('Per-Subject Correlation by Model', fontsize=13)
         ax2.axhline(0, color='gray', linewidth=0.8, linestyle='--', alpha=0.5)
         ax2.legend(loc='upper right', fontsize=9)
@@ -386,13 +393,13 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
             sig_label = _sig_label(row.p_val)
             x_mid = (row.acoustic_mean_r + row.full_mean_r) / 2
             ax3.text(x_mid, yi + 0.22, sig_label, ha='center', va='bottom',
-                     fontsize=10, fontweight='bold')
+                     fontsize=14, fontweight='bold')
 
             if row.model_tag in beats_count:
                 k = beats_count[row.model_tag]
                 ax3.text(1.02, yi, f'{k}/{n_lin}' + (' *' if k == n_lin else ''),
                          transform=ax3.get_yaxis_transform(), ha='left', va='center',
-                         fontsize=8.5, color='dimgray', clip_on=False)
+                         fontsize=12, color='dimgray', clip_on=False)
 
         ax3.scatter(dumbbell_df['acoustic_mean_r'], y, color=colors[0], s=80,
                     edgecolors='white', linewidths=0.7, zorder=3, label='Acoustic (envelope + onsets)')
@@ -400,8 +407,8 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
                     edgecolors='white', linewidths=0.7, zorder=3, label='Full (+ surprisal + entropy)')
 
         legend_handles = [
-            Patch(facecolor=colors[0], edgecolor='none', label='Acoustic (envelope + onsets)'),
-            Patch(facecolor=colors[1], edgecolor='none', label='Full (+ surprisal + entropy)'),
+            Patch(facecolor=colors[0], edgecolor='none', label='A'),
+            Patch(facecolor=colors[1], edgecolor='none', label='A+S'),
         ]
         if divider_y is not None:
             ax3.axhline(divider_y, color='black', linewidth=1.2, alpha=0.7, zorder=2)
@@ -411,15 +418,15 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
             # ]
 
         ax3.set_yticks(y)
-        ax3.set_yticklabels(dumbbell_df['model'], fontsize=10, rotation=45, ha='right',
+        ax3.set_yticklabels(dumbbell_df['model'], fontsize=14, rotation=45, ha='right',
                              rotation_mode='anchor')
         ax3.set_ylim(y.min() - 0.7, y.max() + 0.6)
         ax3.set_xlim(0.04, 0.060)
         ax3.xaxis.set_major_formatter(FormatStrFormatter('%.3f'))
-        ax3.set_xlabel('Mean CV Correlation (r)', fontsize=12)
+        ax3.set_xlabel('Mean r', fontsize=14)
         # ax3.set_title('Acoustic → Full Model Comparison, Split by Linearity', fontsize=13)
         ax3.grid(axis='x', linestyle='--', alpha=0.3, zorder=0)
-        ax3.legend(handles=legend_handles, loc='lower right', fontsize=10)
+        ax3.legend(handles=legend_handles, loc='lower right', fontsize=14)
         plt.tight_layout()
         fig3.subplots_adjust(right=0.78)  # room for the "vs linear k/3" margin annotations
         plt.show()
@@ -429,6 +436,195 @@ def plot_model_comparison(models=None, n_subjects=20, pickle_folder='baselines')
                   "permutation test per pair, FDR-corrected across all "
                   f"{len(nonlinear_df)}x{len(linear_df)} comparisons):")
             display(format_linearity_pvalue_table(linearity_pvals))
+
+    return stats_df
+
+
+def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='baselines'):
+    """
+    Acoustic-only counterpart to the Figure 3 dumbbell block inside
+    plot_model_comparison: same row layout (non-linear models stacked above
+    linear models, ranked best->worst by acoustic_mean_r within each family,
+    with a divider + background shading marking the boundary) and the same
+    right-margin "beats k/n_linear" significance annotation from
+    compute_linearity_pvalues, but with no `full`/acoustic_and_surprisal
+    condition at all -- only f"results/{pickle_folder}/Sub{{sub}}__{{model}}__
+    acoustic.pkl" is loaded (the acoustic_and_surprisal pickle is never
+    touched here, unlike plot_model_comparison).
+
+    Produces two figures over the same ranked row layout:
+      Plot A -- Cleveland dot plot: one dot per model at acoustic_mean_r with
+        a horizontal SEM whisker, x-axis zoomed tightly to the data.
+      Plot B -- horizontal violin per model of the full per-subject acoustic
+        r distribution (mean +/- SEM overlaid), x-axis sized to fit every
+        subject's value rather than zoomed to the means.
+
+    Returns stats_df (columns: model, model_tag, acoustic_mean_r, sem,
+    is_linear), matching plot_model_comparison's return convention.
+    """
+    if models is None:
+        models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'conv_simple', 'transformer_attn', 'transformer_simple' ]
+
+    color = 'steelblue'
+    shading_colors = ['steelblue', 'darkorange']  # bottom (linear) / top (non-linear) band tint, matches Figure 3's convention
+
+    stats_rows = []
+    model_subject_r_acoustic = {}  # model_tag -> {sub: mean r across channels, acoustic condition}
+    skipped_models = []
+
+    for model_name in models:
+        r_acoustic_per_sub = []
+        subs_used = []
+
+        for sub in range(1, n_subjects + 1):
+            try:
+                a = eelbrain.load.unpickle(f"results/{pickle_folder}/Sub{sub}__{model_name}__acoustic.pkl")
+            except FileNotFoundError:
+                continue
+
+            a_r = np.asarray(a['r_per_channel'])
+            r_acoustic_per_sub.append(np.nanmean(a_r))
+            subs_used.append(sub)
+
+        if len(r_acoustic_per_sub) == 0:
+            skipped_models.append(model_name)
+            continue
+
+        r_acoustic_per_sub = np.array(r_acoustic_per_sub)
+        model_subject_r_acoustic[model_name] = dict(zip(subs_used, r_acoustic_per_sub))
+
+        mean_r = r_acoustic_per_sub.mean()
+        sem = r_acoustic_per_sub.std() / np.sqrt(len(r_acoustic_per_sub))
+        stats_rows.append({'model': format_model_name(model_name), 'model_tag': model_name,
+                            'acoustic_mean_r': mean_r, 'sem': sem})
+
+    if skipped_models:
+        print(f"[warn] no pickles found under results/{pickle_folder}/ for: {skipped_models} "
+              f"-- excluded from the plots below")
+
+    stats_df = pd.DataFrame(stats_rows)
+    if len(stats_df) == 0:
+        return stats_df
+
+    stats_df = stats_df.assign(is_linear=stats_df['model_tag'].map(is_linear_model))
+
+    # ── shared row layout: non-linear models on top, linear on the bottom,
+    # ranked best->worst by acoustic_mean_r within each family, with an
+    # extra vertical gap at the group boundary -- identical math to the
+    # Figure 3 dumbbell block in plot_model_comparison, just without a
+    # second (full) condition to pair against.
+    linear_df = stats_df[stats_df['is_linear']].sort_values('acoustic_mean_r', ascending=False)
+    nonlinear_df = stats_df[~stats_df['is_linear']].sort_values('acoustic_mean_r', ascending=False)
+    ranked_df = pd.concat([nonlinear_df, linear_df]).reset_index(drop=True)
+
+    n = len(ranked_df)
+    n_nonlinear = len(nonlinear_df)
+    n_lin = len(linear_df)
+    gap = 0.5
+    row_offset = np.zeros(n)
+    for rank in range(1, n):
+        row_offset[rank] = row_offset[rank - 1] + (1.0 + gap if rank == n_nonlinear else 1.0)
+    y = row_offset.max() - row_offset
+    divider_y = (y[n_nonlinear - 1] + y[n_nonlinear]) / 2 if 0 < n_nonlinear < n else None
+
+    linearity_pvals = compute_linearity_pvalues(
+        model_subject_r_acoustic, nonlinear_df['model_tag'].tolist(), linear_df['model_tag'].tolist())
+    beats_count = {}
+    if linearity_pvals is not None:
+        for nl_tag in nonlinear_df['model_tag']:
+            row = linearity_pvals.loc[nl_tag]
+            beats_count[nl_tag] = sum(
+                (row[(lin_tag, 'p_fdr')] < 0.05) and (row[(lin_tag, 'mean_diff')] > 0)
+                for lin_tag in linear_df['model_tag'])
+
+    fig_height = max(4, 0.6 * (n + gap) + 1)
+    legend_handles = [Patch(facecolor=color, edgecolor='none', label='Acoustic (envelope + onsets)')]
+
+    def _add_shading_and_divider(ax):
+        if divider_y is not None:
+            ax.axhspan(divider_y, y.max() + 0.6, color=shading_colors[1], alpha=0.06, zorder=0)
+            ax.axhspan(y.min() - 0.6, divider_y, color=shading_colors[0], alpha=0.06, zorder=0)
+            ax.axhline(divider_y, color='black', linewidth=1.2, alpha=0.7, zorder=2)
+
+    def _add_beats_annotation(ax):
+        for yi, row in zip(y, ranked_df.itertuples()):
+            if row.model_tag in beats_count:
+                k = beats_count[row.model_tag]
+                ax.text(1.02, yi, f'{k}/{n_lin}',
+                        transform=ax.get_yaxis_transform(), ha='left', va='center',
+                        fontsize=12, color='dimgray', clip_on=False)
+
+    def _finish_axes(ax, xlabel='Mean r'):
+        ax.set_yticks(y)
+        ax.set_yticklabels(ranked_df['model'], fontsize=14, rotation=45, ha='right',
+                            rotation_mode='anchor')
+        ax.set_ylim(y.min() - 0.7, y.max() + 0.6)
+        ax.xaxis.set_major_formatter(FormatStrFormatter('%.3f'))
+        ax.tick_params(axis='x', labelsize=14)
+        ax.set_xlabel(xlabel, fontsize=14)
+        ax.grid(axis='x', linestyle='--', alpha=0.3, zorder=0)
+        # ax.legend(handles=legend_handles, loc='lower right', fontsize=12)
+
+    # ── Plot A -- Cleveland dot plot with SEM whiskers ────────────────────
+    figA, axA = plt.subplots(figsize=(9, fig_height))
+    _add_shading_and_divider(axA)
+
+    axA.errorbar(ranked_df['acoustic_mean_r'], y, xerr=ranked_df['sem'], fmt='none',
+                 ecolor='black', elinewidth=1.3, capsize=4, zorder=2)
+    axA.scatter(ranked_df['acoustic_mean_r'], y, color=color, s=80,
+                edgecolors='white', linewidths=0.7, zorder=3)
+    _add_beats_annotation(axA)
+
+    lo = (ranked_df['acoustic_mean_r'] - ranked_df['sem']).min()
+    hi = (ranked_df['acoustic_mean_r'] + ranked_df['sem']).max()
+    margin = 0.1 * (hi - lo) if hi > lo else 0.005
+    axA.set_xlim(lo - margin, hi + margin)
+    # axA.set_title('Acoustic-Only Model Comparison', fontsize=13)
+    _finish_axes(axA)
+
+    plt.tight_layout()
+    figA.subplots_adjust(right=0.78)  # room for the "vs linear k/n" margin annotations
+    plt.show()
+
+    # ── Plot B -- horizontal violin of the full per-subject distribution ─
+    figB, axB = plt.subplots(figsize=(9, fig_height))
+    _add_shading_and_divider(axB)
+
+    violin_width = 0.8  # < 1-unit row spacing so adjacent violins don't overlap
+    all_vals = []
+    for yi, row in zip(y, ranked_df.itertuples()):
+        vals = np.array(list(model_subject_r_acoustic[row.model_tag].values()))
+        all_vals.append(vals)
+
+        parts = axB.violinplot([vals], positions=[yi], vert=False, widths=violin_width,
+                                showmedians=False, showextrema=False)
+        for pc in parts['bodies']:
+            pc.set_facecolor(color)
+            pc.set_alpha(0.6)
+
+        mean_val = vals.mean()
+        sem_val = vals.std() / np.sqrt(len(vals))
+        axB.errorbar(mean_val, yi, xerr=sem_val, fmt='o', color='black',
+                     markersize=6, capsize=4, linewidth=1.5, zorder=5)
+
+    _add_beats_annotation(axB)
+
+    all_vals = np.concatenate(all_vals)
+    lo, hi = all_vals.min(), all_vals.max()
+    margin = 0.1 * (hi - lo) if hi > lo else 0.005
+    axB.set_xlim(lo - margin, hi + margin)
+    # axB.set_title('Acoustic-Only Model Comparison — Subject Distributions', fontsize=13)
+    _finish_axes(axB)
+
+    plt.tight_layout()
+    figB.subplots_adjust(right=0.78)
+    plt.show()
+
+    if linearity_pvals is not None:
+        print("\nNon-linear vs. linear significance (acoustic feature set only; paired "
+              "permutation test per pair, FDR-corrected across all "
+              f"{len(nonlinear_df)}x{len(linear_df)} comparisons):")
+        display(format_linearity_pvalue_table(linearity_pvals))
 
     return stats_df
 
@@ -494,7 +690,7 @@ def plot_model_results(model, n_subjects=20, pickle_folder='baselines'):
     ])
     _, p_fdr = fdrcorrection(p_per_channel)
 
-    sig_label = '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else 'ns'
+    sig_label = '***' if p_val < 0.001 else '**' if p_val < 0.01 else '*' if p_val < 0.05 else ''
     print(f"\nGroup-level permutation test (mean r across channels):")
     print(f"  p = {p_val:.4f}  {sig_label}")
     print(f"  Mean Δr = {mean_diff:.4f} ± {sem_diff:.4f} SEM")
@@ -648,6 +844,24 @@ def combine_model_results(models=None, n_subjects=20, pickle_folder='baselines')
     per subject / model / feature_set / trial / channel combination, so all
     higher-level stats (mean_r, per-trial r, etc.) can be computed afterwards
     via groupby on this single granular table.
+
+    IMPORTANT -- 'r' here is per_trial_r (Pearson r computed trial-by-trial),
+    NOT r_per_channel (the whole-session-concatenated Pearson r that
+    TRF_*.py/results.build_result reports and that
+    combine_model_results_r_per_channel/plot_model_results/
+    plot_model_comparison use). These are two different statistics --
+    averaging per-trial correlations is not mathematically identical to
+    correlating the concatenation, see verify_combine_model_results -- so
+    any mean_r derived from this DataFrame will differ slightly from the
+    r_per_channel-based figures/tables elsewhere in this notebook. This
+    function is kept on per_trial_r deliberately: it's the only one of the
+    two statistics with a genuine trial dimension, which every caller here
+    needs -- plot_channel_performance's per-channel mean is pooled over
+    trials AND subjects (not just subjects), and any per-trial variability
+    analysis (e.g. inspecting which trials predict worst) has no equivalent
+    once r is collapsed to one whole-session number per channel. Use
+    combine_model_results_r_per_channel instead when only the
+    whole-session-concatenated statistic is needed (matching Table 1a/1b).
 
     Parameters
     - models: list or None -> filter to these model names (e.g. ['sklearn_ridge'])
@@ -915,7 +1129,7 @@ def _resolve_montage_info(channel_names):
     )
 
 
-def find_example_pngs(model, subject, feature_set='acoustic_and_surprisal', pickle_folder='baselines',
+def find_example_pngs(model, subject, feature_set='acoustic', pickle_folder='baselines',
                        channel_idx=None):
     """Paths to the PNGs `results.save_result` already wrote alongside a
     given result's pickle -- alignment (raw units), topobutterfly, and
@@ -950,7 +1164,7 @@ def find_example_pngs(model, subject, feature_set='acoustic_and_surprisal', pick
     }
 
 
-def load_result(model, subject, feature_set='acoustic_and_surprisal', pickle_folder='baselines'):
+def load_result(model, subject, feature_set='acoustic', pickle_folder='baselines'):
     """Load a single result pickle by (model, subject, feature_set), same
     filename convention as every loader above. `subject` may be an int (2) or
     a string ('Sub2'). Returns the raw result dict (meta, r_per_channel,
@@ -960,7 +1174,7 @@ def load_result(model, subject, feature_set='acoustic_and_surprisal', pickle_fol
     return eelbrain.load.unpickle(f"results/{pickle_folder}/{sub_str}__{model}__{feature_set}.pkl")
 
 
-def find_representative_example(model, feature_set='acoustic_and_surprisal', n_subjects=20,
+def find_representative_example(model, feature_set='acoustic', n_subjects=20,
                                  pickle_folder='baselines'):
     """Pick a (subject, channel) pair for `model`/`feature_set` to use in a
     representative single-trial figure (paper §4.4, Figures 3/4) rather than
@@ -992,7 +1206,7 @@ def find_representative_example(model, feature_set='acoustic_and_surprisal', n_s
 
 
 def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',
-                              feature_set='acoustic_and_surprisal', sort_by_r=False,
+                              feature_set='acoustic', sort_by_r=False,
                               topomap_cmap='viridis'):
     """
     For each model in `models`, plot a bar chart of channel name (x-axis) vs.
@@ -1005,7 +1219,18 @@ def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',
 
     Uses each pickle's 'per_trial_r' array (n_trials, n_channels), so the
     per-channel mean here is an average of per-trial correlations, same basis
-    as combine_model_results/verify_combine_model_results.
+    as combine_model_results/verify_combine_model_results -- NOT r_per_channel
+    (the whole-session-concatenated Pearson r used by plot_model_results/
+    plot_model_comparison/combine_model_results_r_per_channel elsewhere in
+    this notebook). The two statistics are only approximately equal (see
+    verify_combine_model_results), so this figure's per-channel means will
+    differ slightly from anything computed off r_per_channel. per_trial_r is
+    kept here deliberately: this plot pools over BOTH trials and subjects
+    (`stacked = np.concatenate(all_r, axis=0)` below), which needs a real
+    trial dimension to pool over -- r_per_channel has already collapsed each
+    subject to one number per channel, with no per-trial spread left to
+    combine with other subjects' trials into a single subjects x trials
+    distribution per channel.
 
     The topomap uses `topomap_cmap` (sequential, default 'viridis') rather
     than the red/white/blue diverging colormap used by the actual-vs-predicted
