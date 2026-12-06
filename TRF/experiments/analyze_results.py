@@ -15,14 +15,19 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
-from matplotlib.ticker import FormatStrFormatter
+from matplotlib.ticker import FormatStrFormatter, MaxNLocator
+from scipy.signal import find_peaks
 from statsmodels.stats.multitest import fdrcorrection
 from IPython.display import display
 
 import eelbrain
 import mne
+import soundfile as sf
 
+import results as res
+import utils
 from model_names import format_model_name, FEATURE_SET_LABELS, is_linear_model
+from generalization_holdout.analyze_holdout_results import MODEL_VARIANT_COLORS
 
 # Use Arial where installed; fall back to metric-compatible substitutes
 # (Helvetica/Liberation Sans/Arimo) so plots stay visually close to Arial
@@ -31,6 +36,20 @@ plt.rcParams['font.family'] = 'sans-serif'
 plt.rcParams['font.sans-serif'] = [
     'Arial', 'Helvetica', 'Liberation Sans', 'Arimo', 'DejaVu Sans',
 ]
+
+# ── Geometry for figures that go into ONE column of a two-column paper ─────
+#
+# Those figures are drawn at roughly 2x a paper column (~3.4in) and scaled
+# down on the page: at PAPER_COLUMN_WIDTH inches wide, PAPER_COLUMN_FONT_SIZE
+# pt type lands at ~7.7pt in print, and saving at PAPER_COLUMN_DPI keeps it
+# sharp through that reduction. The type is deliberately large *relative to
+# the axes* -- widening a figure without raising its font sizes to match is
+# exactly what makes this kind of plot unreadable at column width, so change
+# the two together.
+PAPER_COLUMN_WIDTH = 6.2
+PAPER_COLUMN_FONT_SIZE = 14
+PAPER_COLUMN_SMALL_FONT_SIZE = 12   # legends and margin annotations only
+PAPER_COLUMN_DPI = 300
 
 # Candidate montages to resolve scalp positions from channel *names* alone
 # (the pickle schema doesn't save real electrode positions) -- mirrors
@@ -459,6 +478,20 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
         r distribution (mean +/- SEM overlaid), x-axis sized to fit every
         subject's value rather than zoomed to the means.
 
+    Both figures are drawn for ONE column of a two-column paper -- see
+    PAPER_COLUMN_WIDTH for the sizing rule. Only the width is pinned there;
+    the height follows the model count at a fixed per-row pitch, so adding
+    models makes the figure taller rather than squeezing the rows together.
+
+    Black-and-white printing: the only thing in these figures that carried
+    meaning in colour was the pair of family bands, and it carried it in hue
+    alone -- a steelblue and a darkorange tint at alpha 0.06, which greyscale
+    conversion flattens into the same near-white. The non-linear band is now a
+    grey wash and the linear band plain white, and both are named in small
+    italics at their outer edge, so the split reads from the figure with no
+    colour at all. Everything else (one dot/violin colour for every model,
+    black error bars, grey margin annotations) was already colour-free.
+
     Returns stats_df (columns: model, model_tag, acoustic_mean_r, sem,
     is_linear), matching plot_model_comparison's return convention.
     """
@@ -466,7 +499,16 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
         models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'conv_simple', 'transformer_attn', 'transformer_simple' ]
 
     color = 'steelblue'
-    shading_colors = ['steelblue', 'darkorange']  # bottom (linear) / top (non-linear) band tint, matches Figure 3's convention
+    # Family bands. These used to be a steelblue and a darkorange tint at
+    # alpha 0.06, which is a hue difference and nothing else: printed in black
+    # and white both collapse to the same near-white grey (#f7f8fa vs #fefaf5)
+    # and the linear/non-linear split -- the whole point of the layout --
+    # disappears. Encoded by lightness instead: the non-linear band gets a
+    # real grey wash, the linear band is left white, and each is named in
+    # small type at its outer edge so neither the colour nor the caption has
+    # to carry it. The divider line between them stays as it was.
+    band_face = '0.86'        # non-linear (top) band; linear band is white
+    band_label_color = '0.35'
 
     stats_rows = []
     model_subject_r_acoustic = {}  # model_tag -> {sub: mean r across channels, acoustic condition}
@@ -537,14 +579,31 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
                 (row[(lin_tag, 'p_fdr')] < 0.05) and (row[(lin_tag, 'mean_diff')] > 0)
                 for lin_tag in linear_df['model_tag'])
 
-    fig_height = max(4, 0.6 * (n + gap) + 1)
+    # Rows keep a real pitch at the one-column width instead of the figure
+    # just getting squatter: the 45-degree y tick labels tile along the
+    # diagonal, so a PAPER_COLUMN_FONT_SIZE label needs ~0.27in of pitch to
+    # clear its neighbour and 0.5in leaves it legible rather than merely
+    # non-overlapping. Height is free here -- it's the width that has to
+    # match the column, so don't trade this away to make the figure shorter.
+    row_pitch = 0.5
+    fig_height = max(2.8, row_pitch * (n + gap) + 0.7)
     legend_handles = [Patch(facecolor=color, edgecolor='none', label='Acoustic (envelope + onsets)')]
 
     def _add_shading_and_divider(ax):
-        if divider_y is not None:
-            ax.axhspan(divider_y, y.max() + 0.6, color=shading_colors[1], alpha=0.06, zorder=0)
-            ax.axhspan(y.min() - 0.6, divider_y, color=shading_colors[0], alpha=0.06, zorder=0)
-            ax.axhline(divider_y, color='black', linewidth=1.2, alpha=0.7, zorder=2)
+        if divider_y is None:
+            return
+        top, bottom = y.max() + 0.6, y.min() - 0.6
+        ax.axhspan(divider_y, top, facecolor=band_face, edgecolor='none', zorder=0)
+        ax.axhline(divider_y, color='black', linewidth=1.2, alpha=0.7, zorder=2)
+        # Band names, tucked against the outer edge of each band: above the
+        # top row's marker and below the bottom row's, so they never sit on
+        # the data (the dots span +/-0 and the violins +/-violin_width/2 < 0.4
+        # about each row, and these sit 0.45 out).
+        for label, y_text, va in (('Non-linear', y.max() + 0.45, 'center'),
+                                  ('Linear', y.min() - 0.45, 'center')):
+            ax.text(0.015, y_text, label, transform=ax.get_yaxis_transform(),
+                    ha='left', va=va, fontsize=PAPER_COLUMN_SMALL_FONT_SIZE,
+                    color=band_label_color, style='italic', zorder=4)
 
     def _add_beats_annotation(ax):
         for yi, row in zip(y, ranked_df.itertuples()):
@@ -552,21 +611,26 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
                 k = beats_count[row.model_tag]
                 ax.text(1.02, yi, f'{k}/{n_lin}',
                         transform=ax.get_yaxis_transform(), ha='left', va='center',
-                        fontsize=12, color='dimgray', clip_on=False)
+                        fontsize=PAPER_COLUMN_SMALL_FONT_SIZE, color='dimgray', clip_on=False)
 
     def _finish_axes(ax, xlabel='Mean r'):
         ax.set_yticks(y)
-        ax.set_yticklabels(ranked_df['model'], fontsize=14, rotation=45, ha='right',
-                            rotation_mode='anchor')
+        ax.set_yticklabels(ranked_df['model'], fontsize=PAPER_COLUMN_FONT_SIZE, rotation=45,
+                            ha='right', rotation_mode='anchor')
         ax.set_ylim(y.min() - 0.7, y.max() + 0.6)
         ax.xaxis.set_major_formatter(FormatStrFormatter('%.3f'))
-        ax.tick_params(axis='x', labelsize=14)
-        ax.set_xlabel(xlabel, fontsize=14)
-        ax.grid(axis='x', linestyle='--', alpha=0.3, zorder=0)
+        # 5-decimal-wide tick labels at 14pt collide at this width on
+        # matplotlib's default tick density; 4 bins is what fits.
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
+        ax.tick_params(axis='x', labelsize=PAPER_COLUMN_FONT_SIZE)
+        ax.set_xlabel(xlabel, fontsize=PAPER_COLUMN_FONT_SIZE)
+        # alpha 0.3 on a light band is all but invisible in a greyscale
+        # print; a solid grey at 0.5 still reads as a background rule.
+        ax.grid(axis='x', linestyle='--', color='0.55', alpha=0.5, linewidth=0.7, zorder=1)
         # ax.legend(handles=legend_handles, loc='lower right', fontsize=12)
 
     # ── Plot A -- Cleveland dot plot with SEM whiskers ────────────────────
-    figA, axA = plt.subplots(figsize=(9, fig_height))
+    figA, axA = plt.subplots(figsize=(PAPER_COLUMN_WIDTH, fig_height))
     _add_shading_and_divider(axA)
 
     axA.errorbar(ranked_df['acoustic_mean_r'], y, xerr=ranked_df['sem'], fmt='none',
@@ -583,11 +647,14 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
     _finish_axes(axA)
 
     plt.tight_layout()
-    figA.subplots_adjust(right=0.78)  # room for the "vs linear k/n" margin annotations
+    # Room for the "vs linear k/n" margin annotations. 0.88 rather than the
+    # old 0.78: that reserved 22% of a 9in canvas (~2in) for a 12pt "3/3",
+    # which at this width would eat a third of the plotting area.
+    figA.subplots_adjust(right=0.88)
     plt.show()
 
     # ── Plot B -- horizontal violin of the full per-subject distribution ─
-    figB, axB = plt.subplots(figsize=(9, fig_height))
+    figB, axB = plt.subplots(figsize=(PAPER_COLUMN_WIDTH, fig_height))
     _add_shading_and_divider(axB)
 
     violin_width = 0.8  # < 1-unit row spacing so adjacent violins don't overlap
@@ -617,7 +684,7 @@ def plot_model_comparison_acoustic(models=None, n_subjects=20, pickle_folder='ba
     _finish_axes(axB)
 
     plt.tight_layout()
-    figB.subplots_adjust(right=0.78)
+    figB.subplots_adjust(right=0.88)
     plt.show()
 
     if linearity_pvals is not None:
@@ -1180,29 +1247,399 @@ def find_representative_example(model, feature_set='acoustic', n_subjects=20,
     representative single-trial figure (paper §4.4, Figures 3/4) rather than
     hand-picking one: the subject/channel combination with the single highest
     r_per_channel value across every available subject. Returns
-    (subject_idx, channel_idx, r_value), or raises FileNotFoundError if no
+    (subject_idx, channel_name, r_value), or raises FileNotFoundError if no
     pickles exist for this model/feature_set (has it been run into
     `pickle_folder` yet?).
     """
-    best = None  # (r, subject_idx, channel_idx)
+    best = None  # (r, subject_idx, channel_name)
     for sub in range(1, n_subjects + 1):
         try:
             data = load_result(model, sub, feature_set, pickle_folder)
         except FileNotFoundError:
             continue
         r_per_channel = np.asarray(data['r_per_channel'])
-        ch = int(np.argmax(r_per_channel))
-        r = float(r_per_channel[ch])
+        ch_idx = int(np.argmax(r_per_channel))
+        r = float(r_per_channel[ch_idx])
         if best is None or r > best[0]:
-            best = (r, sub, ch)
+            best = (r, sub, data['meta']['channel_names'][ch_idx])
 
     if best is None:
         raise FileNotFoundError(
             f"No pickles found for model='{model}', feature_set='{feature_set}' under "
             f"results/{pickle_folder}/ -- has this model been run into that folder yet?")
 
-    r, sub, ch = best
-    return sub, ch, r
+    r, sub, channel_name = best
+    return sub, channel_name, r
+
+
+# Representative (subject, channel) example for plot_alignment_rescaled_models
+# -- every model in results.DEFAULT_TRF_MODELS independently picked
+# Sub16/channel 'C1' via find_representative_example (highest r_per_channel),
+# so it's hardcoded here instead of recomputed per model, letting every
+# model share one example subject/channel for a fair overlay.
+DEFAULT_ALIGNMENT_SUBJECT = 'Sub16'
+DEFAULT_ALIGNMENT_CHANNEL = 'C1'
+
+# plot_alignment_rescaled_models' page geometry -- a one-column figure, see
+# PAPER_COLUMN_WIDTH above for the sizing rule.
+_ALIGNMENT_FIGSIZE = (PAPER_COLUMN_WIDTH, 3.9)           # with the stimulus panel
+_ALIGNMENT_FIGSIZE_NO_STIM = (PAPER_COLUMN_WIDTH, 2.8)   # show_stimulus=False
+_ALIGNMENT_FONT_SIZE = PAPER_COLUMN_FONT_SIZE
+# The legend carries up to ~10 entries (every model, plus the actual-EEG
+# trace and the two stimulus traces), so it takes the smaller size: at the
+# Per-model line colours for plot_alignment_rescaled_models ONLY -- this
+# figure deliberately does not use MODEL_VARIANT_COLORS. That table groups
+# models by family (blues for linear, oranges for non-linear), which means
+# four models share a hue range and are told apart only by shade; that is
+# readable in the dumbbell and line plots it was built for, where each model
+# is one marker in its own row, but not here, where eight traces are drawn on
+# top of each other over a <1s window and every one of them has to be picked
+# out of the tangle individually.
+#
+# Every model therefore gets an independent hue, and the eight are solved
+# (hue held fixed, saturation/value fitted) to land on evenly spaced
+# greyscale luminances from 0.055 to 0.615, >=0.08 apart. That spacing is the
+# whole point: the traces are drawn solid, so when the paper is printed in
+# black and white the grey level is the ONLY thing distinguishing one model
+# from another -- there is no dash pattern to fall back on. Consecutive
+# luminance levels are also far apart on the hue wheel, so neighbouring greys
+# are obviously different colours in the colour version.
+#
+# 0.055 rather than 0.0 at the dark end leaves the recorded-EEG trace, drawn
+# solid black at twice the width, a little headroom of its own.
+#
+# Adding a ninth model means re-solving the whole ramp, not appending to it.
+_ALIGNMENT_MODEL_COLORS = {
+    'boosting': "#0032b2",            # navy     greyscale 0.055
+    'sklearn_ridge': "#d00019",       # crimson  greyscale 0.135
+    'mne_ridge': "#009506",           # green    greyscale 0.215
+    'conv_linear': "#2696fe",         # blue     greyscale 0.295
+    'conv_nonlinear': "#ff6be7",      # magenta  greyscale 0.375
+    'conv_simple': "#fe9b63",         # orange   greyscale 0.455
+    'transformer_attn': "#00d7d7",    # cyan     greyscale 0.535
+    'transformer_simple': "#fec600",  # yellow   greyscale 0.615
+}
+
+# full 14pt those rows push the panels out of a one-column aspect.
+_ALIGNMENT_LEGEND_FONT_SIZE = PAPER_COLUMN_SMALL_FONT_SIZE
+_ALIGNMENT_LEGEND_NCOL = 4
+# Fraction of the figure height reserved below the panels for that legend.
+_ALIGNMENT_LEGEND_HEIGHT = 0.2
+_ALIGNMENT_DPI = PAPER_COLUMN_DPI
+
+
+def plot_alignment_rescaled_models(save_dir, models=None,
+                                    subject=DEFAULT_ALIGNMENT_SUBJECT,
+                                    channel=DEFAULT_ALIGNMENT_CHANNEL,
+                                    feature_set='acoustic', pickle_folder='baselines',
+                                    sfreq=res.DEFAULT_SFREQ, raw_units=True, n_seconds=0.7,
+                                    show_stimulus=True):
+    """Predicted-vs-actual EEG alignment plot like results.plot_alignment_rescaled,
+    but with every model in `models` overlaid on one chart instead of one plot
+    per model -- consolidates what used to be a per-model loop (one call to
+    results.plot_alignment_rescaled per model) into a single comparison
+    figure. Loads each model's saved result pickle via load_result, same
+    filename convention as results.py's plot_topoarray/plot_topobutterfly.
+
+    subject/channel default to Sub16/'C1' (DEFAULT_ALIGNMENT_SUBJECT/
+    _CHANNEL) -- the representative example every model in
+    results.DEFAULT_TRF_MODELS independently converged on via
+    find_representative_example (highest r_per_channel), hardcoded here
+    rather than recomputed per model so every model plots the same example.
+
+    channel : channel *name* (e.g. 'C1', 'Fz'), looked up per model against
+        that model's own meta['channel_names'] rather than assumed to be at
+        a fixed index -- so the name stays correct even if two models'
+        channel orderings ever differ.
+
+    Note on the plotted window: Y_true/Y_pred are the concatenated held-out
+    predictions across all of this subject's trials, and this always plots
+    samples [0, n_seconds*sfreq) of that concatenation -- since
+    trial_boundaries[0] always starts at sample 0 and every trial is far
+    longer than n_seconds, this is always trial 1's opening n_seconds, never
+    a later trial or a window chosen for how well it demonstrates model fit.
+
+    show_stimulus : if True, add a subplot below (sharing the time axis) with
+        this subject's trial-1 acoustic envelope and onset-strength signal
+        (the SAME window as the EEG traces above), as bold dashed/dash-dot
+        lines. Neither is a calibrated physical unit (this dataset's
+        precomputed envelope isn't in dB SPL or similar, and 'onsets' is its
+        first difference), so units are labeled 'a.u.' -- EXCEPT the
+        envelope when raw_units=False: it's shown truly per-trial z-scored
+        (via utils.zscore_trials, the same call the training pipeline uses)
+        and labeled 'z-score' instead. 'onsets' fails that same function's
+        sparsity threshold (it's ~75%+ zeros) and is passed through
+        unscaled regardless of raw_units, so its label stays 'a.u.' even
+        when raw_units=False -- it is genuinely never z-scored by the model.
+
+        Two more things are drawn from the same raw audio: a light-grey
+        "shadow" of the actual waveform for this trial's song (read from
+        config.paths.wav_dir via soundfile, at its own native sample rate --
+        NOT resampled to 64 Hz, which would filter away virtually the whole
+        audible spectrum and just look like a second envelope copy),
+        amplitude-scaled to this panel's envelope peak purely for visual
+        alignment, so you can see what the envelope traces the peaks of; and
+        a thin dotted vertical line (on both panels) at each note onset,
+        detected directly from that same waveform (rectify, ~10ms moving-
+        average smooth, positive derivative, peak-pick) rather than from
+        'onset_surprisal' (IDyOM/MIDI-derived onset times, which can drift a
+        few ms out of alignment with the actually-rendered audio). Both are
+        only available when config.stimulus_source_type == 'mat' (true for
+        this dataset); skipped with a printed message otherwise. There is no
+        axis grid -- a horizontal line at 0 and the onset markers above serve
+        as the only reference lines.
+
+    Rescaling: like results.plot_alignment_rescaled, each model's own gain is
+    std(Y_true) / std(Y_pred) over the plotted window. But instead of
+    rescaling each model's trace to its own gain (which would flatten every
+    curve to the same amplitude and hide how much rescaling each model
+    actually needed), every model's predicted trace here is scaled by ONE
+    shared gain -- the mean of the per-model gains -- so the *relative*
+    amplitude differences between models remain visible in the comparison.
+
+    The legend intentionally omits each model's r: this is one 0.7s clip of
+    one trial, illustrative rather than quantitative, and its r would not
+    match (and could be mistaken for) that model's real whole-session
+    r_per_channel reported elsewhere. Both panels' entries share a single
+    horizontal legend below the figure rather than one per-axes legend off
+    to the right, so the figure's width is set by its axes and not by the
+    longest model name.
+
+    Page size: this is drawn for ONE column of a two-column paper -- see
+    _ALIGNMENT_FIGSIZE / _ALIGNMENT_FONT_SIZE / _ALIGNMENT_DPI for the
+    geometry and the reasoning behind it.
+
+    Black-and-white printing: every trace in the top panel is solid, so the
+    grey level a colour converts to is the only thing telling one model from
+    another once the paper is printed. The models are therefore coloured from
+    _ALIGNMENT_MODEL_COLORS -- a palette built for this figure alone, eight
+    independent hues solved onto evenly spaced greyscale luminances -- and NOT
+    from MODEL_VARIANT_COLORS, which groups models by family and so gives four
+    of them near-identical greys. The recorded EEG is set apart by weight
+    instead (2.5pt against 1.3pt), which reads in greyscale as well as in
+    colour. The stimulus panel below keeps its dashed envelope and dash-dot
+    onset traces: there are only two of them, they never overlap the EEG
+    traces, and the line style distinguishes them from the raw-audio backdrop
+    they sit on.
+
+    Models with no saved pickle (or no Y_true/Y_pred) for (subject,
+    feature_set) are skipped with a printed warning, so one missing run
+    doesn't block the rest of the comparison.
+    """
+    if models is None:
+            models = ['boosting', 'sklearn_ridge', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'conv_simple', 'transformer_attn', 'transformer_simple' ]
+
+    # Loaded once and reused for every model's z-score inversion below (and
+    # for the stimulus overlay), instead of each res._invert_zscore call
+    # separately re-reading this subject's raw EEG from disk.
+    raw_trials = res._reload_raw_eeg_trials(subject) if (raw_units or show_stimulus) else None
+
+    per_model = {}  # model -> (pred_plot, gain)
+    true_plot = None
+    for model in models:
+        try:
+            result = load_result(model, subject, feature_set, pickle_folder)
+        except FileNotFoundError:
+            print(f"[plot_alignment_rescaled_models] skipping {model}: no saved pickle for "
+                  f"{subject}/{feature_set}")
+            continue
+        Y_true, Y_pred = result['Y_true'], result['Y_pred']
+        if Y_true is None or Y_pred is None:
+            print(f"[plot_alignment_rescaled_models] skipping {model}: no Y_true/Y_pred saved")
+            continue
+
+        meta = result['meta']
+        try:
+            ch = meta['channel_names'].index(channel)
+        except ValueError:
+            print(f"[plot_alignment_rescaled_models] skipping {model}: channel '{channel}' "
+                  f"not in this result's channel_names")
+            continue
+        n_plot = min(len(Y_true), int(n_seconds * sfreq))
+
+        # Ground truth is identical across models for the same subject, so
+        # invert/slice it only once instead of redundantly re-inverting per
+        # model.
+        if true_plot is None:
+            true_full = (res._invert_zscore(Y_true, meta['trial_boundaries'], subject, raw_trials=raw_trials)
+                         if raw_units else Y_true)
+            true_plot = true_full[:n_plot, ch]
+
+        Y_pred = (res._invert_zscore(Y_pred, meta['trial_boundaries'], subject, raw_trials=raw_trials)
+                  if raw_units else Y_pred)
+        pred_plot = Y_pred[:n_plot, ch]
+        pred_std = pred_plot.std()
+        gain = true_plot.std() / pred_std if pred_std > 0 else 1.0
+        per_model[model] = (pred_plot, gain)
+
+    if not per_model:
+        return None
+
+    shared_gain = float(np.mean([gain for _, gain in per_model.values()]))
+    unit_label = 'Microvolts (μV)' if raw_units else 'z-score'
+    n_plot = len(true_plot)
+    t_plot = np.arange(n_plot) / sfreq
+
+    # Stimulus gets its own subplot below, sharing the time axis, rather than
+    # a second y-axis on the same panel -- easier to read when the EEG and
+    # stimulus traces are on very different scales.
+    if show_stimulus:
+        fig, (ax, ax_stim) = plt.subplots(
+            2, 1, figsize=_ALIGNMENT_FIGSIZE, sharex=True,
+            gridspec_kw={'height_ratios': [3, 1]})
+    else:
+        fig, ax = plt.subplots(figsize=_ALIGNMENT_FIGSIZE_NO_STIM)
+        ax_stim = None
+
+    # The recorded trace is set apart by weight, not by style: every line in
+    # this panel is solid, so at 2.5pt against the models' 1.3pt it is the
+    # only heavy one, which survives greyscale as readily as colour.
+    ax.plot(t_plot, true_plot, color='black', lw=2.5, label='Actual EEG', zorder=10)
+
+    # Eight predicted traces overlaid on one 0.9s clip, all solid, so in a
+    # black-and-white print the grey level is the only thing separating one
+    # model from the next -- hence the purpose-built, luminance-spaced
+    # _ALIGNMENT_MODEL_COLORS rather than the family-grouped
+    # MODEL_VARIANT_COLORS. Drawn at 1.3pt/alpha 0.95 rather than the old
+    # 1.1/0.85: eight overlapping traces need the extra ink to stay separable
+    # once the figure is scaled down to one column.
+    for i, (model, (pred_plot, gain)) in enumerate(per_model.items()):
+        ax.plot(t_plot, pred_plot * shared_gain,
+                color=_ALIGNMENT_MODEL_COLORS.get(model, 'gray'),
+                lw=1.3, alpha=0.95,
+                label=format_model_name(model))
+
+    ax.set_ylabel(unit_label, fontsize=_ALIGNMENT_FONT_SIZE)
+    ax.tick_params(labelsize=_ALIGNMENT_FONT_SIZE)
+    # The shared 1e-5 exponent matplotlib factors out of the y ticks is its
+    # own text artist, and doesn't follow tick_params' label size.
+    ax.yaxis.get_offset_text().set_fontsize(_ALIGNMENT_FONT_SIZE)
+    # ax.set_title(
+        # f'Predicted vs Actual EEG  ·  {subject}, channel {channel}  ·  {feature_set}\n'
+        # f'(every predicted trace rescaled ×{shared_gain:.1f}, the mean of each model\'s own gain)'
+        # )
+    print(
+        f'Predicted vs Actual EEG  ·  {subject}, channel {channel}  ·  {feature_set}\n'
+        f'(every predicted trace rescaled ×{shared_gain:.1f}, the mean of each model\'s own gain)')
+    ax.axhline(0, color='grey', lw=0.8, alpha=0.6, zorder=0)
+    # Legend deliberately NOT drawn per-axes off to the right: that layout
+    # sets the figure's width by the longest model name, which is what made
+    # this figure too wide to drop into one paper column. Both panels' entries
+    # go into a single horizontal legend under the figure instead -- see the
+    # fig.legend call at the end.
+
+    # Trial 1's own envelope/onsets, same [0, n_plot) window as the EEG
+    # traces above (see the "plotted window" docstring note) -- colors 8/9
+    # of tab10, deliberately past the model loop's cmap(i % 10) range (at
+    # most 8 models today) so these never collide with a model's color.
+    if ax_stim is not None:
+        plt.setp(ax.get_xticklabels(), visible=False)
+
+        if raw_units:
+            stim_trial0 = raw_trials[0]
+            envelope_unit = 'a.u.'
+        else:
+            # utils.zscore_trials applies the SAME per-trial z-scoring the
+            # model actually saw. 'onsets' fails its sparsity threshold
+            # (mostly zeros -- see zscore_trials's docstring) and is passed
+            # through unscaled either way, so only envelope actually differs
+            # here; onsets is intentionally not labeled "z-score" below.
+            stim_trial0 = utils.zscore_trials(
+                raw_trials, feature_keys=['envelope', 'onsets'], subject=subject)[0]
+            envelope_unit = 'z-score'
+        envelope = stim_trial0['envelope'][:n_plot]
+        onsets = stim_trial0['onsets'][:n_plot]
+
+        # Raw audio waveform as a light-grey backdrop, showing what the
+        # envelope above is tracing the peaks of. Plotted at its own native
+        # sample rate (not downsampled to 64 Hz, which would filter out
+        # virtually the whole audible spectrum and just look like a second
+        # copy of the envelope) over the same [0, n_plot/sfreq) seconds,
+        # amplitude-scaled to this panel's envelope peak purely for visual
+        # alignment -- not a real physical-unit conversion.
+        onset_times = np.array([])
+        try:
+            from config import load_config
+            audio_config = load_config()
+            if audio_config.stimulus_source_type == 'mat':
+                song_id = audio_config.trial_to_song_id[1]  # trial 0 -> event marker 1
+                wav_path = audio_config.paths.wav_dir / f"{song_id}.wav"
+                audio, audio_sr = sf.read(str(wav_path), always_2d=False)
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=1)
+                n_audio = int(round(n_plot / sfreq * audio_sr))
+                audio_slice = audio[:n_audio]
+                t_audio = np.arange(len(audio_slice)) / audio_sr
+                peak = np.abs(audio_slice).max()
+                audio_scaled = audio_slice * (envelope.max() / peak) if peak > 0 else audio_slice
+                ax_stim.plot(t_audio, audio_scaled, color='lightgrey', lw=0.5, alpha=0.9,
+                             zorder=0)
+
+                # Note onsets detected directly from the raw waveform itself,
+                # rather than from 'onset_surprisal' (IDyOM/MIDI-derived,
+                # which can drift a few ms out of alignment with the actual
+                # rendered audio -- confirmed on this trial). Amplitude-flux
+                # onset detection: rectify, smooth with a ~10ms moving
+                # average to get an amplitude envelope, take its positive
+                # derivative ("flux"), then peak-pick with a minimum spacing
+                # so closely-spaced flux ripples don't produce duplicate
+                # onsets. Detected over a 1s-padded window for filter
+                # warm-up/context, then clipped to the plotted window.
+                context_end = min(len(audio), int((n_plot / sfreq + 1.0) * audio_sr))
+                seg = audio[:context_end]
+                win = max(1, int(round(0.010 * audio_sr)))
+                smoothed = np.convolve(np.abs(seg), np.ones(win) / win, mode='same')
+                flux = np.diff(smoothed, prepend=smoothed[0]).clip(min=0)
+                min_distance = int(round(0.12 * audio_sr))
+                threshold = flux.max() * 0.15
+                if threshold > 0:
+                    peaks, _ = find_peaks(flux, height=threshold, distance=min_distance)
+                    onset_times = peaks[peaks / audio_sr <= n_plot / sfreq] / audio_sr
+            else:
+                print("[plot_alignment_rescaled_models] skipping raw waveform backdrop: "
+                      f"stimulus_source_type={audio_config.stimulus_source_type!r} not supported "
+                      "(only 'mat' is)")
+        except (FileNotFoundError, KeyError) as e:
+            print(f"[plot_alignment_rescaled_models] skipping raw waveform backdrop: {e}")
+
+        # Vertical marker at each detected onset, on both panels so
+        # onset-locked EEG responses can be read directly against the model
+        # predictions above.
+        for j, ot in enumerate(onset_times):
+            ax_stim.axvline(ot, color='dimgrey', linestyle=':', lw=1.0, alpha=0.6, zorder=1)
+            ax.axvline(ot, color='dimgrey', linestyle=':', lw=1.0, alpha=0.4, zorder=0)
+
+        ax_stim.plot(t_plot, envelope, color='#4A4A4A', lw=2.0, linestyle='--', alpha=0.9,
+                     zorder=2, label=f'Envelope')
+        ax_stim.plot(t_plot, onsets, color='#8A7968', lw=2.0, linestyle='-.', alpha=0.9,
+                     zorder=2, label='Onset')
+        ax_stim.set_ylabel('Stimulus\namplitude', fontsize=_ALIGNMENT_FONT_SIZE)
+        ax_stim.set_xlabel('Time (s)', fontsize=_ALIGNMENT_FONT_SIZE)
+        ax_stim.tick_params(labelsize=_ALIGNMENT_FONT_SIZE)
+        ax_stim.axhline(0, color='grey', lw=0.8, alpha=0.6, zorder=0)
+    else:
+        ax.set_xlabel('Time (s)', fontsize=_ALIGNMENT_FONT_SIZE)
+
+    # One legend for the whole figure, laid out horizontally below both
+    # panels, so the figure's width is set by its axes rather than by the
+    # legend (see the note next to the EEG panel above). Handles are taken
+    # from both axes in draw order: actual EEG, then each model, then the
+    # stimulus traces.
+    handles, labels = ax.get_legend_handles_labels()
+    if ax_stim is not None:
+        stim_handles, stim_labels = ax_stim.get_legend_handles_labels()
+        handles += stim_handles
+        labels += stim_labels
+    fig.legend(handles, labels, loc='lower center', ncol=_ALIGNMENT_LEGEND_NCOL,
+               fontsize=_ALIGNMENT_LEGEND_FONT_SIZE, frameon=False,
+               bbox_to_anchor=(0.5, 0), handlelength=1.8, columnspacing=1.2)
+    plt.tight_layout(rect=(0, _ALIGNMENT_LEGEND_HEIGHT, 1, 1))
+    suffix = '_raw' if raw_units else ''
+    suffix += '_stim' if show_stimulus else ''
+    fname = save_dir / f"{subject}_{feature_set}_all_models_alignment_ch{channel}{suffix}_rescaled.png"
+    plt.savefig(fname, dpi=_ALIGNMENT_DPI, bbox_inches='tight')
+    plt.close(fig)
+    return fname
 
 
 def plot_channel_performance(models, n_subjects=20, pickle_folder='baselines',

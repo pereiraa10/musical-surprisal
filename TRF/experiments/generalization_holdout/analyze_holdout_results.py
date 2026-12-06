@@ -145,7 +145,7 @@ PARADIGM_ORDER = [
     'paradigm4_across_subject_across_stimulus',
     'paradigm3_across_subject_within_stimulus',
     'paradigm2_within_subject_across_stimulus',
-    'paradigm1_memorization_ceiling',
+    # 'paradigm1_memorization_ceiling',
 ]
 # Short internal codes, kept only for cheap identifier-matching (see
 # plot_ordered_generalization_line_plot's p4_key lookup below) and for
@@ -186,9 +186,8 @@ MODEL_VARIANTS = ['boosting', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'tra
 # a given model is always the same color across figures/panels regardless of
 # subsetting or ordering of `model_variants` at call time. Used by
 # plot_ordered_generalization_line_plot -- deliberately NOT the
-# acoustic/acoustic_and_surprisal color dicts in plot_generalization_boxplots
-# / plot_null_and_memorization_gaps, which encode feature_set, not model
-# identity. Covers every label in MODEL_SPECS_FOR_ANALYSIS, including
+# acoustic/acoustic_and_surprisal color dict in plot_generalization_boxplots,
+# which encodes feature_set, not model identity. Covers every label in MODEL_SPECS_FOR_ANALYSIS, including
 # 'sklearn_ridge'/'conv_separable' which aren't in the default MODEL_VARIANTS.
 #
 # Colors are grouped by linear vs. non-linear family (model_names.
@@ -198,20 +197,33 @@ MODEL_VARIANTS = ['boosting', 'mne_ridge', 'conv_linear', 'conv_nonlinear', 'tra
 # linear model gets a shade of blue, every non-linear model a shade of
 # orange (darkest = best acoustic-only performer, from that same figure's
 # ranking), so the family split reads at a glance here too. Sampled from
-# matplotlib's Blues/Oranges colormaps at the dark end (>=0.48) so every
-# shade stays legible on white; 'conv_separable' is excluded from both
+# ColorBrewer's Blues/Oranges ramps; 'conv_separable' is excluded from both
 # families (see MODEL_VARIANTS comment above) and keeps a neutral gray.
+#
+# Chosen to survive black-and-white printing. The shades within each family
+# are spaced by *relative luminance*, not just by hue, so the palette still
+# carries model identity once a printer converts it to greyscale: the eight
+# models land on eight distinct greys spanning 0.03..0.49, and no two models
+# in the same family are closer than 0.09. (The previous palette put
+# 'boosting' at 0.140 and 'conv_simple' at 0.143 -- literally the same grey --
+# and crammed five of the eight into 0.02..0.19.) The two families interleave
+# on that scale, so a blue and an orange can still land close together in
+# greyscale, which is fine for the marker-per-row layouts this table serves.
+# A figure that draws all eight as overlapping lines needs hues that are
+# independent rather than family-grouped -- see analyze_results.
+# _ALIGNMENT_MODEL_COLORS, which is built for exactly that and is deliberately
+# separate from this one.
 MODEL_VARIANT_COLORS = {
-    # -- linear family: shades of blue --
-    'mne_ridge': "#08147d",
-    'boosting': "#2c63cf",
-    'conv_linear': "#8fc4e8",
-    'sklearn_ridge': "#36bfe4",
-    # -- non-linear family: shades of orange --
-    'conv_nonlinear': "#953309",
-    'conv_simple': "#cd2414",
-    'transformer_attn': "#c05c05",
-    'transformer_simple': "#b9932b",
+    # -- linear family: shades of blue (dark -> light) --
+    'mne_ridge': "#08306b",       # greyscale luminance 0.032
+    'boosting': "#2171b5",        # 0.155
+    'sklearn_ridge': "#4292c6",   # 0.258
+    'conv_linear': "#59b7e0",     # 0.414
+    # -- non-linear family: shades of orange (dark -> light) --
+    'conv_nonlinear': "#7f2704",      # 0.060
+    'conv_simple': "#d94801",         # 0.194
+    'transformer_attn': "#f16913",    # 0.289
+    'transformer_simple': "#e8b12a",  # 0.488
     # -- unclassified (ablation, not one of the 5 compared architectures) --
     'conv_separable': '#7f7f7f',
 }
@@ -228,7 +240,9 @@ def build_subj_r(combined_holdout_df, model_variants=MODEL_VARIANTS):
     subject instead of one per (subject, fold); paradigms with subject-disjoint
     folds (null/3/4) pass straight through since each subject only ever
     appears in one fold. Returns subj_r with an ordered categorical
-    `paradigm` column (PARADIGM_ORDER) and rows restricted to `model_variants`.
+    `paradigm` column and rows restricted to `model_variants` and to the
+    paradigms listed in PARADIGM_ORDER -- a paradigm present on disk but not
+    listed there is dropped outright, not just left uncategorized.
     """
     df = combined_holdout_df.copy()
     df['model_variant'] = df['model_tag'].map(MODEL_TAG_TO_VARIANT)
@@ -251,6 +265,20 @@ def build_subj_r(combined_holdout_df, model_variants=MODEL_VARIANTS):
         .dropna(subset=['model_variant'])
     )
     subj_r = subj_r[subj_r['model_variant'].isin(model_variants)]
+
+    # PARADIGM_ORDER is the single switch for which paradigms this module
+    # analyzes at all: anything on disk but not listed there (e.g.
+    # 'paradigm1_memorization_ceiling', run but deliberately left out of the
+    # paper) is dropped here, so no downstream plot/table/stat can pick it
+    # up. Dropping is deliberate -- the pd.Categorical below would otherwise
+    # coerce those rows' paradigm to NaN and carry them silently, where
+    # anything that doesn't happen to group with observed=True/dropna would
+    # still see them.
+    unlisted = sorted(set(subj_r['paradigm'].unique()) - set(PARADIGM_ORDER))
+    if unlisted:
+        n_dropped = int(subj_r['paradigm'].isin(unlisted).sum())
+        print(f"[info] {n_dropped} row(s) dropped: paradigm(s) not in PARADIGM_ORDER: {unlisted}")
+        subj_r = subj_r[~subj_r['paradigm'].isin(unlisted)]
     subj_r['paradigm'] = pd.Categorical(subj_r['paradigm'], categories=PARADIGM_ORDER, ordered=True)
     return subj_r
 
@@ -547,9 +575,8 @@ def plot_ordered_generalization_line_plot(subj_r, model_variants=MODEL_VARIANTS,
     paradigm structure, but one line per model_variant (tracking mean r
     across the paradigm difficulty gradient) instead of one boxplot panel
     per model_variant -- a more concise view for seeing at a glance (1)
-    which models perform best overall, (2) that performance stays above the
-    null baseline even at the hardest paradigm, and (3) that it stays below
-    the paradigm-1 memorization ceiling.
+    which models perform best overall and (2) that performance stays above
+    the null baseline even at the hardest paradigm.
 
     One subplot per feature_set (sharey=True, mirroring
     plot_generalization_boxplots' panel/figsize pattern), paradigms on the
@@ -702,69 +729,14 @@ def plot_ordered_generalization_line_plot(subj_r, model_variants=MODEL_VARIANTS,
     return fig
 
 
-def plot_null_and_memorization_gaps(subj_r, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
-    """Paper Figure 2 (§4.3): a slope-graph with three connected points per
-    (model_variant, feature_set) -- null-baseline mean r -> Paradigm 4
-    (across-subject, across-stimulus) mean r -> Paradigm 1 (memorization
-    ceiling) mean r -- so the null-baseline gap and the memorization gap read
-    as two segment lengths on one compact axis. This is the paper's own
-    recommended option (a) over a grouped-bar-of-gaps or reusing Figure 1's
-    boxplot panels (§4.3 "Open design question").
-
-    Each line is computed over only the subjects common to all three stages
-    (an intersection, not null's matched-n=10 unioned with paradigm1's
-    full-n=20), so the two gap segments on one line are directly comparable
-    to each other rather than mixing subject sets partway through.
-
-    Returns (fig, gap_df) -- gap_df has one row per (model_variant,
-    feature_set) with the three stage means, n_subjects used, and the two
-    gap magnitudes, for a companion table/caption.
-    """
-    stages = ['null_baseline', 'paradigm4_across_subject_across_stimulus', 'paradigm1_memorization_ceiling']
-    stage_labels = [format_paradigm_name(stages[0]), f'{format_paradigm_name(stages[1])}\n(matched)',
-                     format_paradigm_name(stages[2])]
-    fs_linestyle = {'acoustic': '--', 'acoustic_and_surprisal': '-'}
-    variant_colors = plt.cm.tab10(np.linspace(0, 1, max(len(model_variants), 2)))
-
-    fig, ax = plt.subplots(figsize=(7, 6))
-    rows = []
-    for variant, color in zip(model_variants, variant_colors):
-        for fs in feature_sets:
-            series = [subj_series(subj_r, st, variant, fs) for st in stages]
-            if any(s.empty for s in series):
-                continue
-            common = sorted(set.intersection(*(set(s.index) for s in series)))
-            if not common:
-                continue
-            means = [s.loc[common].mean() for s in series]
-            ax.plot(range(3), means, marker='o', color=color, linestyle=fs_linestyle[fs],
-                    label=f'{format_model_name(variant)} ({fs})', linewidth=2, markersize=6)
-            rows.append({
-                'model_variant': variant, 'feature_set': fs, 'n_subjects': len(common),
-                'null_r': means[0], 'paradigm4_r': means[1], 'paradigm1_r': means[2],
-                'null_baseline_gap': means[1] - means[0], 'memorization_gap': means[2] - means[1],
-            })
-
-    ax.set_xticks(range(3))
-    ax.set_xticklabels(stage_labels, fontsize=9)
-    ax.axhline(0, color='gray', lw=0.8, ls='--', alpha=0.5)
-    ax.set_ylabel('Subject-level mean r (channel-averaged)')
-    ax.set_title('Null-baseline gap and memorization gap, per model / feature set')
-    ax.legend(fontsize=8, loc='upper left', bbox_to_anchor=(1.02, 1))
-    plt.tight_layout()
-
-    gap_df = pd.DataFrame(rows)
-    return fig, gap_df
-
-
 def build_main_results_table(subj_r, di_liberto_df, model_variants=MODEL_VARIANTS, feature_sets=FEATURE_SETS):
     """Paper Table 1a / 1b (§4.1): one row per model_variant, columns = the
     Di Liberto-replication mean r (per-subject LOOCV, from
     `analyze_results.combine_model_results`'s output over results/baselines
     -- pass as `di_liberto_df`, with columns including 'model', 'feature_set',
-    'subject', 'r'), the null-baseline mean r, Paradigm 1-4 mean r, Paradigm 4
-    at the null-matched n, and the permutation p-value for Paradigm 4
-    (matched) vs. null.
+    'subject', 'r'), the null-baseline mean r, one mean-r column per paradigm
+    in PARADIGM_ORDER, Paradigm 4 at the null-matched n, and the permutation
+    p-value for Paradigm 4 (matched) vs. null.
 
     Returns {feature_set: DataFrame}, matching the paper's Table 1a
     (acoustic_and_surprisal) / 1b (acoustic) split. A model_variant with no
@@ -784,13 +756,11 @@ def build_main_results_table(subj_r, di_liberto_df, model_variants=MODEL_VARIANT
                 dl_sub.groupby('subject')['r'].mean().mean() if len(dl_sub) else np.nan)
 
             null_s = subj_series(subj_r, 'null_baseline', variant, fs)
-            p1_s = subj_series(subj_r, 'paradigm1_memorization_ceiling', variant, fs)
             p2_s = subj_series(subj_r, 'paradigm2_within_subject_across_stimulus', variant, fs)
             p3_s = subj_series(subj_r, 'paradigm3_across_subject_within_stimulus', variant, fs)
             p4_s = subj_series(subj_r, 'paradigm4_across_subject_across_stimulus', variant, fs)
 
             row[f'{format_paradigm_name("null_baseline")} (mean r)'] = null_s.mean() if len(null_s) else np.nan
-            row[format_paradigm_name('paradigm1_memorization_ceiling')] = p1_s.mean() if len(p1_s) else np.nan
             row[format_paradigm_name('paradigm2_within_subject_across_stimulus')] = p2_s.mean() if len(p2_s) else np.nan
             row[format_paradigm_name('paradigm3_across_subject_within_stimulus')] = p3_s.mean() if len(p3_s) else np.nan
             row[f'{format_paradigm_name("paradigm4_across_subject_across_stimulus")} (full, n=20)'] = \
@@ -816,6 +786,195 @@ def build_main_results_table(subj_r, di_liberto_df, model_variants=MODEL_VARIANT
             del row['_matched_n']
         tables[fs] = pd.DataFrame(rows).round(4)
     return tables
+
+
+# Short column headers for the paper's generalization table -- the formal
+# PARADIGM_DISPLAY_NAMES ('Hold-out Songs & Subjects') don't fit a two-column
+# table, and the caption already refers to the conditions by these short
+# names. LaTeX-escaped as written (the '&' must stay '\&'). Edit here rather
+# than at the call site so every regeneration of the table matches the paper.
+LATEX_PARADIGM_HEADERS = {
+    'null_baseline': 'Null',
+    'paradigm2_within_subject_across_stimulus': 'Song',
+    'paradigm3_across_subject_within_stimulus': 'Subj.',
+    'paradigm4_across_subject_across_stimulus': r'Song \& Subj.',
+}
+
+_DEFAULT_LATEX_CAPTION = (
+    r'Generalization performance by condition (mean $r$). $^\dagger$ Dagger indicates '
+    r'significant improvement over all three linear baselines after paired permutation '
+    r'testing and FDR correction. Asterisks indicate significance vs.\ the Null baseline '
+    r'($^{*}p<.05$, $^{**}p<.01$, $^{***}p<.001$) when Song \& Subj.\ uses the '
+    r'subject-matched $n$={matched_n} subsample.'
+)
+
+
+def _latex_stars(p):
+    """LaTeX superscript significance marker for a p-value ('' if ns/NaN)."""
+    if p is None or (isinstance(p, float) and np.isnan(p)):
+        return ''
+    if p < 0.001:
+        return r'$^{***}$'
+    if p < 0.01:
+        return r'$^{**}$'
+    if p < 0.05:
+        return r'$^{*}$'
+    return ''
+
+
+def _beats_all_linear(linearity_pvalues, variant, feature_set, paradigms, alpha=0.05):
+    """True if `variant` significantly beat EVERY linear model it was tested
+    against, at every paradigm in `paradigms` -- the dagger criterion.
+    Requires p_fdr < alpha AND a positive mean_diff (mean_diff is
+    nonlinear-minus-linear, see compute_linearity_pvalues_by_paradigm), so a
+    significant difference in the WRONG direction never earns a dagger.
+    Returns False when the model was never tested (e.g. a linear model, which
+    never appears in the 'nonlinear_variant' column).
+    """
+    rows = linearity_pvalues[(linearity_pvalues['nonlinear_variant'] == variant)
+                             & (linearity_pvalues['feature_set'] == feature_set)
+                             & (linearity_pvalues['paradigm'].isin(paradigms))]
+    if rows.empty:
+        return False
+    # Every (paradigm, linear model) cell that exists must pass, AND every
+    # paradigm asked for must actually be present -- a paradigm missing from
+    # linearity_pvalues would otherwise pass vacuously.
+    if set(rows['paradigm'].astype(str)) != {str(p) for p in paradigms}:
+        return False
+    return bool(((rows['p_fdr'] < alpha) & (rows['mean_diff'] > 0)).all())
+
+
+def format_generalization_latex_table(subj_r, linearity_pvalues, feature_set='acoustic',
+                                       model_variants=MODEL_VARIANTS, paradigm_order=PARADIGM_ORDER,
+                                       p4_display='matched', dagger_paradigms=None, alpha=0.05,
+                                       column_headers=None, caption=None,
+                                       label='tab:generalization', body_only=False):
+    """The paper's generalization table (§4.2) as copy-pasteable LaTeX.
+
+    One row per model, non-linear models first then linear (each group in
+    `model_variants` order), columns = Null baseline mean r followed by one
+    mean-r column per generalization paradigm ordered easy -> hard. Values
+    are subject-level means from `subj_r` (built from combined_holdout_df via
+    `build_subj_r`, so channels and folds are already collapsed to one r per
+    subject -- the unit of replication, see §3.5).
+
+    Two annotations, matching the caption:
+      dagger on the model name -- that non-linear model significantly beat
+        EVERY linear baseline (p_fdr < alpha and a positive mean_diff) at
+        every paradigm in `dagger_paradigms` (default: all paradigms in the
+        table). Read from `linearity_pvalues`, i.e.
+        compute_linearity_pvalues_by_paradigm's output -- pass it built with
+        the SAME feature_set as this table, since its FDR correction is
+        applied jointly across whatever family it was given.
+      asterisks on the last column -- paradigm 4 vs. the null baseline, from
+        `paradigm4_vs_null_matched` (the subject-matched subsample, since
+        the null baseline runs on paradigm 3's smaller held-out subject set).
+
+    `p4_display` picks what the paradigm-4 column SHOWS: 'matched' (default,
+    the mean over just the null-matched subsample, which is what the caption
+    describes and what the p-value is computed on) or 'full' (the mean over
+    all of paradigm 4's test subjects). The p-value is from the matched
+    subsample either way; 'full' therefore pairs a displayed mean with a
+    p-value computed on a subset of it, so prefer 'matched' unless the text
+    explicitly distinguishes the two.
+
+    The best value in each generalization column is wrapped in \\textbf{};
+    the Null column is not bolded (a higher null is not a better result).
+
+    Returns the LaTeX string (also printed-ready); `body_only=True` returns
+    just the tabular rows without the surrounding table/tabular environment.
+    """
+    # PARADIGM_ORDER runs null, then hardest -> easiest (it drives the
+    # generalization line plot's x-axis); the table reads easy -> hard, so
+    # the non-null paradigms are reversed here.
+    gen_paradigms = [p for p in paradigm_order if p != 'null_baseline'][::-1]
+    if dagger_paradigms is None:
+        dagger_paradigms = gen_paradigms
+    headers = {**LATEX_PARADIGM_HEADERS, **(column_headers or {})}
+
+    nonlinear = [v for v in model_variants if not is_linear_model(v)]
+    linear = [v for v in model_variants if is_linear_model(v)]
+    ordered_variants = nonlinear + linear
+
+    p4_key = 'paradigm4_across_subject_across_stimulus'
+    rows = []
+    matched_n = 0
+    for variant in ordered_variants:
+        name = format_model_name(variant)
+        if _beats_all_linear(linearity_pvalues, variant, feature_set, dagger_paradigms, alpha):
+            name += r'$^\dagger$'
+
+        null_s = subj_series(subj_r, 'null_baseline', variant, feature_set)
+        values = [null_s.mean() if len(null_s) else np.nan]
+        for paradigm in gen_paradigms:
+            s = subj_series(subj_r, paradigm, variant, feature_set)
+            values.append(s.mean() if len(s) else np.nan)
+
+        matched_r, n_matched, p_val = paradigm4_vs_null_matched(subj_r, variant, feature_set)
+        matched_n = max(matched_n, n_matched)
+        if p4_display == 'matched':
+            values[1 + gen_paradigms.index(p4_key)] = matched_r
+        elif p4_display != 'full':
+            raise ValueError(f"p4_display must be 'full' or 'matched', got {p4_display!r}")
+
+        # permutation_test returns count/n_permutations with no add-one
+        # correction, so an observed difference more extreme than all 10,000
+        # permutations comes back as exactly 0.0. A permutation p-value of 0
+        # is not a valid quantity to print, and at the matched n it would
+        # also claim a precision the test cannot reach (the exact two-tailed
+        # floor is 2/2**n), so flag it rather than emit '***' silently.
+        if p_val == 0:
+            warnings.warn(
+                f"{variant}: paradigm-4-vs-null p-value is exactly 0 (n={n_matched}). "
+                f"Report it as p < 1/n_permutations, not p = 0; the exact two-tailed "
+                f"floor at this n is {2 / 2 ** n_matched:.4g}.")
+        rows.append({'name': name, 'values': values, 'stars': _latex_stars(p_val)})
+
+    # Bold the best value in each generalization column (not the Null column).
+    best_idx = {}
+    for col in range(1, 1 + len(gen_paradigms)):
+        col_vals = [r['values'][col] for r in rows]
+        if np.all(np.isnan(col_vals)):
+            continue
+        best_idx[col] = int(np.nanargmax(col_vals))
+
+    def cell(value, col, row_idx, is_last):
+        if np.isnan(value):
+            return '---'
+        text = f'{value:.4f}'
+        if best_idx.get(col) == row_idx:
+            text = rf'\textbf{{{text}}}'
+        return text + (rows[row_idx]['stars'] if is_last else '')
+
+    name_w = max(len(r['name']) for r in rows)
+    body_lines = []
+    for i, row in enumerate(rows):
+        cells = [cell(v, c, i, is_last=(c == len(gen_paradigms)))
+                 for c, v in enumerate(row['values'])]
+        widths = [8] * len(cells)
+        padded = [c.ljust(w) for c, w in zip(cells, widths)]
+        body_lines.append(f"{row['name'].ljust(name_w)} & " + ' & '.join(padded) + r' \\')
+    body = '\n'.join(body_lines)
+    if body_only:
+        return body
+
+    header_cells = [headers.get(p, format_paradigm_name(p)) for p in ['null_baseline'] + gen_paradigms]
+    caption_text = (caption or _DEFAULT_LATEX_CAPTION).replace('{matched_n}', str(matched_n))
+
+    return '\n'.join([
+        r'\begin{table}[t]',
+        r'\centering',
+        r'\begin{tabular}{l' + 'r' * len(header_cells) + '}',
+        r'\toprule',
+        'Model'.ljust(name_w) + ' & ' + ' & '.join(h.ljust(8) for h in header_cells) + r' \\',
+        r'\midrule',
+        body,
+        r'\bottomrule',
+        r'\end{tabular}',
+        rf'\caption{{{caption_text}}}',
+        rf'\label{{{label}}}',
+        r'\end{table}',
+    ])
 
 
 def variance_decomposition_table(combined_holdout_df, paradigm_order=PARADIGM_ORDER,
@@ -893,7 +1052,7 @@ def musician_breakdown(subj_r, paradigms=('null_baseline', 'paradigm3_across_sub
     subject_type), plus an independent t-test (musician vs. non-musician)
     per (paradigm, model_variant, feature_set) cell for `paradigms` (default:
     the three paradigms balanced by design on subject_type, per §3.5/§5.4 --
-    null_baseline, paradigm3, paradigm4; paradigms 1/2 include every subject
+    null_baseline, paradigm3, paradigm4; paradigm 2 includes every subject
     in every fold so a musician/non-musician split there isn't the balanced
     comparison the paper's design guarantees).
 

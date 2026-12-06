@@ -19,10 +19,10 @@ MODEL_DISPLAY_NAMES = {
     'sklearn_ridge': 'Ridge (scikit-learn)',
     'mne_ridge': 'Ridge',
     'conv_linear': 'Linear CNN',
-    'conv_nonlinear': 'TRF-CNN',
+    'conv_nonlinear': 'TRF CNN',
     'conv_separable': 'Conv (Separable)',
-    'conv_simple': 'Dilated-CNN',
-    'transformer_attn': 'TRF-Trans',
+    'conv_simple': 'Dilated CNN',
+    'transformer_attn': 'TRF Trans',
     'transformer_simple': 'Global Trans',
 }
 

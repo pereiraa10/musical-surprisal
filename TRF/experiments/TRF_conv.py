@@ -182,7 +182,9 @@ def extract_kernel(model, variant):
     'linear'    : the single Conv1d weight IS the kernel.
     'separable' : composes the temporal bank and 1x1 spatial readout, both
                   linear, into one effective kernel.
-    'nonlinear' : no single linear kernel exists; returns None.
+    'nonlinear' : no single linear kernel exists; returns None (see
+                  extract_impulse_kernel below for the empirical alternative
+                  used for this variant).
     """
     if variant == 'linear':
         conv = model.net[1]
@@ -199,6 +201,43 @@ def extract_kernel(model, variant):
         return np.ascontiguousarray(np.transpose(eff, (0, 2, 1)))
 
     return None
+
+
+def extract_impulse_kernel(model, n_features, n_channels, lag_min, lag_max,
+                            probe_len, device):
+    """Effective TRF-like kernel via impulse-response probing, for model
+    variants (e.g. 'nonlinear') with no single linear kernel to read off.
+    For each feature channel, feed a unit impulse (amplitude 1, all other
+    features held at 0) through the trained model and read off its output
+    relative to the impulse position. Valid for any model, linear or not --
+    it uses only the model's actual input/output mapping, not its internal
+    weights, so there's no permutation-symmetry issue averaging across
+    independently-initialized LOOCV folds the way raw hidden-unit weights
+    would have.
+
+    This is an amplitude-1 empirical impulse response, useful as an
+    illustrative visualization -- not a literal linear-system property,
+    since a nonlinear model's response can depend on impulse amplitude/sign
+    and on what else is happening in its input (here: silence).
+
+    probe_len must leave enough margin on both sides of the impulse to keep
+    edge-padding artifacts out of the kept [lag_min, lag_max] window.
+
+    Returns (n_channels, lag_max - lag_min + 1, n_features) ndarray, ascending
+    in lag (index 0 = lag_min), matching build_result's weights convention
+    (same axis order extract_kernel already produces for 'linear'/'separable').
+    """
+    impulse_pos = probe_len // 2
+    n_lags = lag_max - lag_min + 1
+    kernel = np.zeros((n_channels, n_lags, n_features), dtype=np.float32)
+    model.eval()
+    with torch.no_grad():
+        for f in range(n_features):
+            x = torch.zeros(1, n_features, probe_len, dtype=torch.float32, device=device)
+            x[0, f, impulse_pos] = 1.0
+            y = model(x).cpu().numpy()[0]                      # (n_channels, probe_len)
+            kernel[:, :, f] = y[:, impulse_pos + lag_min : impulse_pos + lag_max + 1]
+    return kernel
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -339,7 +378,12 @@ def loocv_conv(ds, n_features, n_channels):
         fold_train_mse.append(tr_mse)
         fold_val_mse.append(v_mse)
         fold_val_r.append(v_r)
-        kernels.append(extract_kernel(model, MODEL_VARIANT))
+        if MODEL_VARIANT == 'nonlinear':
+            kernels.append(extract_impulse_kernel(
+                model, n_features, n_channels, LAG_MIN, LAG_MAX,
+                probe_len=128, device=DEVICE))
+        else:
+            kernels.append(extract_kernel(model, MODEL_VARIANT))
 
         # Held-out eval on the full trial i (same full-trial inference as before).
         held = ds.trials[i]

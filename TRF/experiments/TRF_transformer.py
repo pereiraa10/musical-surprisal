@@ -203,6 +203,57 @@ class StimToEEGTransformer(nn.Module):
 
 
 # ════════════════════════════════════════════════════════════════════════════════
+# Effective-kernel extraction — this model has no single linear kernel (attention
+# + nonlinear FF blocks), so an empirical impulse-response probe stands in for
+# TRF_conv.py's extract_kernel. See TRF_conv.py for the identical helper.
+# ════════════════════════════════════════════════════════════════════════════════
+
+def extract_impulse_kernel(model, n_features, n_channels, lag_min, lag_max,
+                            probe_len, device):
+    """Effective TRF-like kernel via impulse-response probing: for each
+    feature channel, feed a unit impulse (amplitude 1, all other features
+    held at 0) through the trained model and read off its output relative
+    to the impulse position. Valid for any model, linear or not -- it uses
+    only the model's actual input/output mapping, not its internal weights,
+    so there's no permutation-symmetry issue averaging across independently
+    -initialized LOOCV folds the way raw hidden-unit weights would have.
+
+    This is an amplitude-1 empirical impulse response, useful as an
+    illustrative visualization -- not a literal linear-system property,
+    since a nonlinear model's response can depend on impulse amplitude/sign
+    and on what else is happening in its input (here: silence).
+
+    probe_len must leave enough margin on both sides of the impulse to keep
+    edge-padding artifacts out of the kept [lag_min, lag_max] window -- this
+    model's strided AudioEncoder + linearly-interpolated EEGDecoder and its
+    stacked AttentionBlocks can compound beyond ATTN_LAG_MIN/MAX's nominal
+    per-block bound, so probe_len is set generously (see loocv_transformer)
+    rather than assumed tight.
+
+    Returns (n_channels, lag_max - lag_min + 1, n_features) ndarray, ascending
+    in lag (index 0 = lag_min), matching build_result's weights convention.
+    """
+    impulse_pos = probe_len // 2
+    n_lags = lag_max - lag_min + 1
+    kernel = np.zeros((n_channels, n_lags, n_features), dtype=np.float32)
+    model.eval()
+    with torch.no_grad():
+        for f in range(n_features):
+            x = torch.zeros(1, n_features, probe_len, dtype=torch.float32, device=device)
+            x[0, f, impulse_pos] = 1.0
+            y = model(x).cpu().numpy()[0]                      # (n_channels, probe_len)
+            kernel[:, :, f] = y[:, impulse_pos + lag_min : impulse_pos + lag_max + 1]
+    return kernel
+
+
+def average_kernel(kernels):
+    """Average per-fold kernels; None if any fold's kernel is None."""
+    if any(k is None for k in kernels):
+        return None
+    return np.mean(kernels, axis=0)
+
+
+# ════════════════════════════════════════════════════════════════════════════════
 # Training / evaluation — leave-one-trial-out, matching TRF_conv.py's protocol
 # ════════════════════════════════════════════════════════════════════════════════
 
@@ -313,13 +364,21 @@ def train_one_fold(ds, train_trial_ids, n_features, n_channels):
 def loocv_transformer(ds, n_features, n_channels):
     """Leave-one-trial-out CV over the windowed TRFDataset `ds`.
 
-    Returns (Y_pred_concat, Y_true_concat, trial_boundaries, lc_stats).
-    Unlike TRF_conv.py's 'linear'/'separable' variants, the transformer has no
-    single linear kernel to extract — weights are always None (see main()).
+    Returns (Y_pred_concat, Y_true_concat, trial_boundaries, kernels, lc_stats).
+    Unlike TRF_conv.py's 'linear'/'separable' variants, this model has no
+    single linear kernel to extract directly -- `kernels` instead holds one
+    empirical impulse-response kernel per fold (extract_impulse_kernel,
+    cropped to ATTN_LAG_MIN/ATTN_LAG_MAX), averaged by average_kernel() in
+    main() the same way TRF_conv.py averages its per-fold kernels.
     """
     n_trials = ds.n_trials
-    Y_pred_all, Y_true_all, trial_boundaries = [], [], []
+    Y_pred_all, Y_true_all, trial_boundaries, kernels = [], [], [], []
     fold_train_mse, fold_val_mse, fold_val_r = [], [], []
+    # Generous margin around the impulse so the strided AudioEncoder +
+    # interpolated EEGDecoder, plus compounding across DEPTH stacked
+    # AttentionBlocks, can't leak edge-padding artifacts into the kept
+    # [ATTN_LAG_MIN, ATTN_LAG_MAX] window.
+    PROBE_LEN = 400
     offset = 0
 
     for i in range(n_trials):
@@ -342,6 +401,9 @@ def loocv_transformer(ds, n_features, n_channels):
         fold_train_mse.append(tr_mse)
         fold_val_mse.append(v_mse)
         fold_val_r.append(v_r)
+        kernels.append(extract_impulse_kernel(
+            model, n_features, n_channels, ATTN_LAG_MIN, ATTN_LAG_MAX,
+            probe_len=PROBE_LEN, device=DEVICE))
 
         # Held-out eval on the full trial i — single forward pass, arbitrary T.
         held = ds.trials[i]
@@ -375,7 +437,7 @@ def loocv_transformer(ds, n_features, n_channels):
         n_epochs=max_epochs,
     )
     return (np.concatenate(Y_pred_all), np.concatenate(Y_true_all),
-            trial_boundaries, lc_stats)
+            trial_boundaries, kernels, lc_stats)
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -465,8 +527,9 @@ def main():
                   f"| features={n_features} channels={ds.n_channels} "
                   f"| window={WINDOW_SAMPLES}smp hop={HOP_SAMPLES}smp batch={BATCH_SIZE}")
 
-            Y_pred, Y_true, trial_boundaries, lc_stats = loocv_transformer(
+            Y_pred, Y_true, trial_boundaries, kernels, lc_stats = loocv_transformer(
                 ds, n_features, ds.n_channels)
+            weights = average_kernel(kernels)
 
             training_history = {
                 'mean_train_mse': lc_stats.mean_train_mse, 'std_train_mse': lc_stats.std_train_mse,
@@ -480,7 +543,7 @@ def main():
                 feature_keys=feature_keys, model_family='transformer',
                 model_variant='attn', channel_names=ds.channel_names,
                 Y_true=Y_true, Y_pred=Y_pred, trial_boundaries=trial_boundaries,
-                weights=None, training_history=training_history,
+                weights=weights, training_history=training_history,
                 extra_meta={'hyperparams': hyperparams},
             )
             path = res.result_filename(
